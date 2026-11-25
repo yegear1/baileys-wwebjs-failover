@@ -1757,5 +1757,115 @@ describe("BaileysDriver", () => {
         rmSync(tempParent, { recursive: true, force: true });
       }
     });
+
+    it("logs structured diagnostic metadata for sticker, audioSticker, and futureProof messages before normalization", async () => {
+      const tempParent = mkdtempSync(join(tmpdir(), "baileys-sticker-diag-"));
+      const { sock, ev } = createMockSocket();
+      const infoMock = vi.fn();
+      const mockLogger = {
+        info: infoMock,
+        warn: vi.fn(),
+        error: vi.fn(),
+        debug: vi.fn(),
+        trace: vi.fn(),
+        fatal: vi.fn(),
+        child: vi.fn(),
+      } as unknown as Parameters<typeof BaileysDriver.prototype.connect> extends never[]
+        ? never
+        : NonNullable<ConstructorParameters<typeof BaileysDriver>[0]>["logger"];
+
+      const driver = new BaileysDriver({
+        authDir: join(tempParent, "auth"),
+        logger: mockLogger,
+        authStateLoader: vi.fn().mockResolvedValue({
+          state: {} as AuthenticationState,
+          saveCreds: vi.fn(),
+        }),
+        socketFactory: vi.fn().mockReturnValue(sock) as unknown as (
+          config: UserFacingSocketConfig,
+        ) => WASocket,
+      });
+
+      const received: InboundMessage[] = [];
+      driver.onMessage(async (msg) => {
+        received.push(msg);
+      });
+
+      try {
+        await driver.connect();
+
+        ev.emit("messages.upsert", {
+          type: "notify",
+          messages: [
+            {
+              key: {
+                id: "sticker-diag-1",
+                remoteJid: "5511999999999@s.whatsapp.net",
+                fromMe: false,
+              },
+              messageTimestamp: 1700000020,
+              message: {
+                stickerMessage: {
+                  url: "https://mmg.whatsapp.net/v/sticker.enc",
+                  mimetype: "image/webp",
+                  isAnimated: true,
+                  isLottie: false,
+                  jpegThumbnail: Buffer.from("huge-thumb-bytes"),
+                  pngThumbnail: new Uint8Array([1, 2, 3, 4]),
+                  fileSha256: new Uint8Array([10, 20, 30]),
+                  audioMessage: {
+                    url: "https://mmg.whatsapp.net/v/audio.enc",
+                    mimetype: "audio/ogg; codecs=opus",
+                    seconds: 3,
+                  },
+                },
+                futureProofMessage: {
+                  message: {
+                    stickerPackMessage: {
+                      name: "Audio Stickers",
+                    },
+                  },
+                },
+              },
+            },
+          ],
+        });
+
+        await vi.waitFor(() => {
+          expect(received.length).toBe(1);
+        });
+
+        const diagCall = infoMock.mock.calls.find(
+          (call) => call[1] === "Inbound sticker/futureProof protobuf diagnostic",
+        );
+        expect(diagCall).toBeDefined();
+        const payload = diagCall?.[0] as Record<string, unknown>;
+        expect(payload.id).toBe("sticker-diag-1");
+        expect(payload.remoteJid).toBe("5511999999999@s.whatsapp.net");
+        expect(payload.msgKeys).toEqual(["stickerMessage", "futureProofMessage"]);
+        expect(payload.stickerMessage).toEqual({
+          url: "https://mmg.whatsapp.net/v/sticker.enc",
+          mimetype: "image/webp",
+          isAnimated: true,
+          isLottie: false,
+          fileSha256: "<Uint8Array(3)>",
+          audioMessage: {
+            url: "https://mmg.whatsapp.net/v/audio.enc",
+            mimetype: "audio/ogg; codecs=opus",
+            seconds: 3,
+          },
+        });
+        expect(payload.futureProofMessage).toEqual({
+          message: {
+            stickerPackMessage: {
+              name: "Audio Stickers",
+            },
+          },
+        });
+      } finally {
+        await driver.disconnect();
+        rmSync(tempParent, { recursive: true, force: true });
+      }
+    });
   });
 });

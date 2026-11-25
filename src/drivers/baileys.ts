@@ -19,6 +19,78 @@ import { logger as defaultLogger } from "../index.js";
 import { ensureSecureAuthDirectory, purgeAuthDirectory } from "./auth-utils.js";
 import { mapBaileysMessageToInbound, mapOutboundToBaileysContent } from "./baileys-mapper.js";
 
+const STICKER_DIAGNOSTIC_KEY_PATTERN = /sticker|futureproof|associatedchild/i;
+const OMITTED_DIAGNOSTIC_BINARY_KEYS = new Set(["jpegThumbnail", "pngThumbnail"]);
+const MAX_DIAGNOSTIC_LOG_DEPTH = 5;
+
+function sanitizeProtoForLog(value: unknown, depth = 0): unknown {
+  if (value === null || value === undefined) {
+    return value;
+  }
+  if (value instanceof Uint8Array) {
+    return `<Uint8Array(${value.byteLength})>`;
+  }
+  if (typeof value !== "object") {
+    return value;
+  }
+  if (depth >= MAX_DIAGNOSTIC_LOG_DEPTH) {
+    return "[MaxDepth]";
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => sanitizeProtoForLog(item, depth + 1));
+  }
+
+  const maybeLong = value as { toNumber?: unknown };
+  if (typeof maybeLong.toNumber === "function") {
+    return (maybeLong as { toNumber: () => number }).toNumber();
+  }
+
+  const sanitized: Record<string, unknown> = {};
+  for (const [key, entryValue] of Object.entries(value as Record<string, unknown>)) {
+    if (OMITTED_DIAGNOSTIC_BINARY_KEYS.has(key)) {
+      continue;
+    }
+    if (entryValue !== undefined && entryValue !== null) {
+      sanitized[key] = sanitizeProtoForLog(entryValue, depth + 1);
+    }
+  }
+  return sanitized;
+}
+
+function extractStickerDiagnosticPayload(
+  webMsg: proto.IWebMessageInfo,
+): Record<string, unknown> | null {
+  if (!webMsg.message || typeof webMsg.message !== "object") {
+    return null;
+  }
+
+  const msgRecord = webMsg.message as Record<string, unknown>;
+  const msgKeys = Object.keys(msgRecord);
+  if (!msgKeys.some((key) => STICKER_DIAGNOSTIC_KEY_PATTERN.test(key))) {
+    return null;
+  }
+
+  const payload: Record<string, unknown> = {
+    id: webMsg.key?.id ?? null,
+    remoteJid: webMsg.key?.remoteJid ?? null,
+    msgKeys,
+  };
+
+  for (const field of [
+    "stickerMessage",
+    "audioStickerMessage",
+    "futureProofMessage",
+    "associatedChildMessage",
+    "lottieStickerMessage",
+  ] as const) {
+    if (msgRecord[field] !== undefined && msgRecord[field] !== null) {
+      payload[field] = sanitizeProtoForLog(msgRecord[field]);
+    }
+  }
+
+  return payload;
+}
+
 /**
  * Bounded retry counter cache for Baileys.
  *
@@ -861,6 +933,11 @@ export class BaileysDriver implements IWhatsAppDriver {
       let groupParticipants: string[] | undefined;
       if (remoteJid?.endsWith("@g.us")) {
         groupParticipants = await this.getGroupParticipants(remoteJid);
+      }
+
+      const stickerDiagnostic = extractStickerDiagnosticPayload(webMsg);
+      if (stickerDiagnostic) {
+        this.logger.info(stickerDiagnostic, "Inbound sticker/futureProof protobuf diagnostic");
       }
 
       const inbound = mapBaileysMessageToInbound(webMsg, selfJid, groupParticipants);
