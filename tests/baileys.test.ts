@@ -2070,7 +2070,49 @@ describe("BaileysDriver", () => {
         expect(socketFactory).toHaveBeenCalledWith(
           expect.objectContaining({
             version: [2, 3000, 1056000001],
+            syncFullHistory: false,
           }),
+        );
+      } finally {
+        await driver.disconnect();
+        rmSync(tempParent, { recursive: true, force: true });
+      }
+    });
+
+    it("flushes stalled Baileys event buffer when isBuffering remains true", async () => {
+      const tempParent = mkdtempSync(join(tmpdir(), "baileys-buffer-flush-"));
+      const authDir = join(tempParent, "baileys-auth");
+      const { sock, ev } = createMockSocket();
+      let buffering = true;
+      (ev as unknown as { isBuffering: () => boolean }).isBuffering = () => buffering;
+      const flushMock = vi.fn(() => {
+        buffering = false;
+        return true;
+      });
+      ev.flush = flushMock;
+
+      const driver = new BaileysDriver({
+        authDir,
+        socketFactory: vi.fn().mockReturnValue(sock) as unknown as (
+          config: UserFacingSocketConfig,
+        ) => WASocket,
+        authStateLoader: async () => ({
+          state: { creds: {}, keys: {} } as unknown as AuthenticationState,
+          saveCreds: vi.fn().mockResolvedValue(undefined),
+        }),
+        eventBufferFlushIntervalMs: 25,
+        autoReconnect: false,
+      });
+
+      try {
+        await driver.connect();
+        ev.emit("connection.update", { connection: "open" });
+
+        await vi.waitFor(
+          () => {
+            expect(flushMock).toHaveBeenCalledTimes(1);
+          },
+          { timeout: 1000 },
         );
       } finally {
         await driver.disconnect();

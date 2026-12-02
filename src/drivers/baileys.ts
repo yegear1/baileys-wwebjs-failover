@@ -251,6 +251,11 @@ export interface BaileysDriverOptions {
    * Cache TTL in milliseconds for the dynamically fetched WA Web version. Default: 3,600,000 ms (1 hour).
    */
   readonly versionCacheTtlMs?: number;
+  /**
+   * Interval/grace window in milliseconds for flushing a stalled Baileys event buffer.
+   * Set to 0 to disable. Default: 2,000 ms.
+   */
+  readonly eventBufferFlushIntervalMs?: number;
 }
 
 function parseWaWebVersion(raw?: string): WAVersion | undefined {
@@ -339,6 +344,9 @@ export class BaileysDriver implements IWhatsAppDriver {
   private isIntentionalDisconnect = false;
   private reconnectTimer: NodeJS.Timeout | undefined = undefined;
   private reconnectAttempt = 0;
+  private readonly eventBufferFlushIntervalMs: number;
+  private bufferFlushTimer: NodeJS.Timeout | undefined = undefined;
+  private bufferingObservedSince: number | undefined = undefined;
 
   constructor(options: BaileysDriverOptions = {}) {
     this.authDir = options.authDir ?? process.env.AUTH_DIR_BAILEYS ?? "/data/auth/baileys";
@@ -373,6 +381,7 @@ export class BaileysDriver implements IWhatsAppDriver {
         : 5000);
     this.explicitVersion = options.version ?? parseWaWebVersion(process.env.WA_WEB_VERSION);
     this.versionCacheTtlMs = options.versionCacheTtlMs ?? 3600 * 1000;
+    this.eventBufferFlushIntervalMs = options.eventBufferFlushIntervalMs ?? 2000;
     // INVARIANT: Skip live network version fetches when a mock socketFactory is injected
     // unless a custom versionFetcher is explicitly supplied, keeping unit tests hermetic.
     this.versionFetcher =
@@ -433,6 +442,7 @@ export class BaileysDriver implements IWhatsAppDriver {
   public async connect(): Promise<void> {
     this.isIntentionalDisconnect = false;
     this.clearReconnectTimer();
+    this.stopEventBufferWatchdog();
 
     // INVARIANT: Clean up any prior socket reference before creating a new connection to prevent leaks
     if (this.socket) {
@@ -460,6 +470,8 @@ export class BaileysDriver implements IWhatsAppDriver {
     const sock = this.socketFactory({
       auth: state,
       printQRInTerminal: false,
+      syncFullHistory: false,
+      shouldSyncHistoryMessage: () => false,
       ...(resolvedVersion ? { version: resolvedVersion } : {}),
       logger: this.logger.child({ engine: "baileys" }) as unknown as NonNullable<
         UserFacingSocketConfig["logger"]
@@ -487,6 +499,7 @@ export class BaileysDriver implements IWhatsAppDriver {
   public async disconnect(): Promise<void> {
     this.isIntentionalDisconnect = true;
     this.clearReconnectTimer();
+    this.stopEventBufferWatchdog();
     this.reconnectAttempt = 0;
     this.authState = null;
     this.recentSessionHeals.clear();
@@ -616,6 +629,7 @@ export class BaileysDriver implements IWhatsAppDriver {
       this.reconnectAttempt = 0;
       this.clearReconnectTimer();
       this.qrCode = undefined;
+      this.startEventBufferWatchdog();
       this.updateStatus({
         engine: "baileys",
         state: "CONNECTED",
@@ -640,6 +654,7 @@ export class BaileysDriver implements IWhatsAppDriver {
   }
 
   private handleDisconnect(error?: unknown): void {
+    this.stopEventBufferWatchdog();
     this.connectedStateClean();
     const boomError = error as BoomLikeError | undefined;
     const statusCode = boomError?.output?.statusCode;
@@ -791,6 +806,57 @@ export class BaileysDriver implements IWhatsAppDriver {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = undefined;
     }
+  }
+
+  /**
+   * Periodically checks if Baileys' internal event buffer is stuck in buffering state
+   * (e.g. when `upsertMessage` calls `ev.buffer()` without a matching `ev.flush()`, or when
+   * `CB:ib,,offline` is delayed/omitted) and flushes buffered `messages.upsert` events so
+   * inbound messages and Signal session self-healing are never silently starved.
+   */
+  private startEventBufferWatchdog(): void {
+    this.stopEventBufferWatchdog();
+    if (this.eventBufferFlushIntervalMs <= 0) {
+      return;
+    }
+
+    this.bufferFlushTimer = setInterval(() => {
+      if (!this.socket || !this.status.connected) {
+        return;
+      }
+
+      const ev = this.socket.ev as unknown as {
+        isBuffering?: () => boolean;
+        flush?: () => boolean;
+      };
+      if (typeof ev.isBuffering !== "function" || typeof ev.flush !== "function") {
+        return;
+      }
+
+      if (ev.isBuffering()) {
+        const now = Date.now();
+        if (this.bufferingObservedSince === undefined) {
+          this.bufferingObservedSince = now;
+        } else if (now - this.bufferingObservedSince >= this.eventBufferFlushIntervalMs) {
+          this.bufferingObservedSince = undefined;
+          const flushed = ev.flush();
+          if (flushed) {
+            this.logger.info("Flushed stalled Baileys event buffer");
+          }
+        }
+      } else {
+        this.bufferingObservedSince = undefined;
+      }
+    }, this.eventBufferFlushIntervalMs);
+    this.bufferFlushTimer.unref?.();
+  }
+
+  private stopEventBufferWatchdog(): void {
+    if (this.bufferFlushTimer) {
+      clearInterval(this.bufferFlushTimer);
+      this.bufferFlushTimer = undefined;
+    }
+    this.bufferingObservedSince = undefined;
   }
 
   private connectedStateClean(): void {
