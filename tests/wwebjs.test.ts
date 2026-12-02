@@ -853,5 +853,157 @@ describe("Container Process Hygiene & Teardown", () => {
         cleanup();
       }
     });
+
+    it("downloads and populates base64 media.data for direct media messages", async () => {
+      const { driver, mockClient, cleanup } = createTestDriver();
+      const received: InboundMessage[] = [];
+      driver.onMessage(async (msg) => {
+        received.push(msg);
+      });
+
+      const sampleBase64 = Buffer.from("fake-image-bytes").toString("base64");
+
+      try {
+        await driver.connect();
+
+        mockClient.emit("message", {
+          id: { id: "wweb-direct-media-1" },
+          from: "5511999998888@c.us",
+          fromMe: false,
+          timestamp: 1700000200,
+          type: "image",
+          body: "!s",
+          hasMedia: true,
+          filehash: "direct-hash-1",
+          downloadMedia: vi.fn().mockResolvedValue({
+            mimetype: "image/jpeg",
+            data: sampleBase64,
+            filename: "photo.jpg",
+            filesize: 16,
+          }),
+        });
+
+        await vi.waitFor(() => {
+          expect(received.length).toBe(1);
+        });
+
+        expect(received[0]?.type).toBe("image");
+        expect(received[0]?.textBody).toBe("!s");
+        expect(received[0]?.media).toEqual({
+          mimeType: "image/jpeg",
+          digest: "direct-hash-1",
+          caption: "!s",
+          data: sampleBase64,
+          filename: "photo.jpg",
+          sizeBytes: 16,
+        });
+      } finally {
+        await driver.disconnect();
+        cleanup();
+      }
+    });
+
+    it("resolves quoted media and populates base64 media.data for !s replies", async () => {
+      const { driver, mockClient, cleanup } = createTestDriver();
+      const received: InboundMessage[] = [];
+      driver.onMessage(async (msg) => {
+        received.push(msg);
+      });
+
+      const sampleVideoBase64 = Buffer.from("fake-video-bytes").toString("base64");
+
+      try {
+        await driver.connect();
+
+        mockClient.emit("message", {
+          id: { id: "wweb-quoted-cmd-1" },
+          from: "5511999998888@c.us",
+          fromMe: false,
+          timestamp: 1700000201,
+          type: "chat",
+          body: "!s",
+          hasMedia: false,
+          hasQuotedMsg: true,
+          getQuotedMessage: vi.fn().mockResolvedValue({
+            id: { id: "wweb-quoted-target-1" },
+            from: "5511999998888@c.us",
+            fromMe: false,
+            timestamp: 1700000190,
+            type: "video",
+            hasMedia: true,
+            filehash: "quoted-video-hash-1",
+            downloadMedia: vi.fn().mockResolvedValue({
+              mimetype: "video/mp4",
+              data: sampleVideoBase64,
+              filesize: 16,
+            }),
+          }),
+        });
+
+        await vi.waitFor(() => {
+          expect(received.length).toBe(1);
+        });
+
+        expect(received[0]?.type).toBe("text");
+        expect(received[0]?.textBody).toBe("!s");
+        expect(received[0]?.media).toEqual({
+          mimeType: "video/mp4",
+          digest: "quoted-video-hash-1",
+          data: sampleVideoBase64,
+          sizeBytes: 16,
+        });
+      } finally {
+        await driver.disconnect();
+        cleanup();
+      }
+    });
+
+    it("falls back to client.getChatById when rawMessage.getChat throws and falls back to sendPresenceAvailable on presence error", async () => {
+      const { driver, mockClient, cleanup } = createTestDriver();
+      const received: InboundMessage[] = [];
+      driver.onMessage(async (msg) => {
+        received.push(msg);
+      });
+
+      const getChatByIdSpy = vi.spyOn(mockClient, "getChatById").mockImplementation(async (id) => {
+        if (id.endsWith("@g.us")) {
+          return {
+            isGroup: true,
+            participants: [{ id: { _serialized: "5511999997777@c.us" } }],
+            sendStateTyping: mockClient.sendStateTypingMock,
+            clearState: mockClient.clearStateMock,
+          };
+        }
+        throw new Error("r");
+      });
+
+      try {
+        await driver.connect();
+
+        mockClient.emit("message", {
+          id: { id: "wweb-grp-fallback-1" },
+          from: "12036302482394@g.us",
+          author: "5511999997777@c.us",
+          fromMe: false,
+          timestamp: 1700000202,
+          type: "chat",
+          body: "hello",
+          getChat: vi.fn().mockRejectedValue(new Error("r")),
+        });
+
+        await vi.waitFor(() => {
+          expect(received.length).toBe(1);
+        });
+
+        expect(getChatByIdSpy).toHaveBeenCalledWith("12036302482394@g.us");
+        expect(received[0]?.groupParticipants).toEqual(["5511999997777@s.whatsapp.net"]);
+
+        await driver.sendPresence("5511999997777@s.whatsapp.net", "composing");
+        expect(mockClient.sendPresenceAvailableMock).toHaveBeenCalledTimes(1);
+      } finally {
+        await driver.disconnect();
+        cleanup();
+      }
+    });
   });
 });

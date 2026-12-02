@@ -739,4 +739,99 @@ describe("FailoverOrchestrator", () => {
 
     await orchestrator.shutdown();
   });
+
+  it("resets circuit breaker when WAN connectivity guard suppresses failover so recovery can re-trigger", async () => {
+    const primary = new MockWhatsAppDriver("baileys");
+    const standby = new MockWhatsAppDriver("wwebjs", { state: "STANDBY_READY", connected: false });
+
+    let hostOnline = false;
+    const orchestrator = new FailoverOrchestrator({
+      primaryDriver: primary,
+      standbyDriver: standby,
+      circuitBreakerOptions: { failureThreshold: 2 },
+      enableHostConnectivityGuard: true,
+      hostConnectivityProbe: async () => hostOnline,
+      disableBackgroundProbeTimer: true,
+    });
+
+    await orchestrator.start();
+
+    // Trip circuit breaker while host WAN is offline
+    primary.simulateStatusChange({
+      engine: "baileys",
+      state: "DISCONNECTED",
+      connected: false,
+      error: "WAN down 1",
+    });
+    primary.simulateStatusChange({
+      engine: "baileys",
+      state: "ERROR",
+      connected: false,
+      error: "WAN down 2",
+    });
+
+    await vi.waitFor(() => {
+      expect(orchestrator.getState()).toBe("PRIMARY_ACTIVE");
+      expect(orchestrator.getSnapshot().failureCount).toBe(0);
+    });
+
+    // Host WAN comes back online, but primary still fails -> failover must now succeed
+    hostOnline = true;
+    primary.simulateStatusChange({
+      engine: "baileys",
+      state: "ERROR",
+      connected: false,
+      error: "Primary still down 1",
+    });
+    primary.simulateStatusChange({
+      engine: "baileys",
+      state: "ERROR",
+      connected: false,
+      error: "Primary still down 2",
+    });
+
+    await vi.waitFor(() => {
+      expect(orchestrator.getState()).toBe("FALLBACK_ACTIVE");
+    });
+
+    await orchestrator.shutdown();
+  });
+
+  it("resets circuit breaker in PRIMARY_ACTIVE when primary reconnects to CONNECTED", async () => {
+    const primary = new MockWhatsAppDriver("baileys");
+    const standby = new MockWhatsAppDriver("wwebjs", { state: "STANDBY_READY", connected: false });
+
+    const orchestrator = new FailoverOrchestrator({
+      primaryDriver: primary,
+      standbyDriver: standby,
+      gatewayMode: "baileys_only",
+      circuitBreakerOptions: { failureThreshold: 1 },
+      disableBackgroundProbeTimer: true,
+    });
+
+    await orchestrator.start();
+
+    primary.simulateStatusChange({
+      engine: "baileys",
+      state: "ERROR",
+      connected: false,
+      error: "Auto-reconnect failed after 5 attempts",
+    });
+
+    await vi.waitFor(() => {
+      expect(orchestrator.getSnapshot().failureCount).toBe(1);
+    });
+    expect(orchestrator.getState()).toBe("PRIMARY_ACTIVE");
+
+    // Primary recovers via cooldown reconnect
+    primary.simulateStatusChange({
+      engine: "baileys",
+      state: "CONNECTED",
+      connected: true,
+    });
+
+    expect(orchestrator.getSnapshot().failureCount).toBe(0);
+
+    await orchestrator.shutdown();
+  });
 });

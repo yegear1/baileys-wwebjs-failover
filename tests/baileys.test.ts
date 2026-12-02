@@ -747,6 +747,125 @@ describe("BaileysDriver", () => {
     }
   });
 
+  it("recovers from ERROR state via cooldown reconnect and resets backoff attempts on open", async () => {
+    const tempParent = mkdtempSync(join(tmpdir(), "auth-baileys-cooldown-"));
+    const authDir = join(tempParent, "creds");
+    const { sock, ev } = createMockSocket();
+
+    let connectCount = 0;
+    const driver = new BaileysDriver({
+      authDir,
+      reconnectInitialDelayMs: 5,
+      reconnectMaxDelayMs: 10,
+      reconnectMaxAttempts: 1,
+      reconnectCooldownMs: 25,
+      authStateLoader: vi.fn().mockResolvedValue({
+        state: {} as AuthenticationState,
+        saveCreds: vi.fn(),
+      }),
+      socketFactory: vi.fn().mockImplementation(() => {
+        connectCount += 1;
+        return sock;
+      }) as unknown as (config: UserFacingSocketConfig) => WASocket,
+    });
+
+    try {
+      await driver.connect();
+      expect(connectCount).toBe(1);
+      ev.emit("connection.update", { connection: "open" });
+
+      const transientErr = Object.assign(new Error("error in sending keep alive"), {
+        output: { statusCode: 408 },
+      });
+
+      // Drop 1 -> schedules fast attempt 1
+      ev.emit("connection.update", {
+        connection: "close",
+        lastDisconnect: { error: transientErr },
+      });
+
+      await vi.waitFor(() => {
+        expect(connectCount).toBe(2);
+      });
+
+      // Drop 2 -> fast attempts exhausted (reconnectMaxAttempts = 1) -> ERROR
+      ev.emit("connection.update", {
+        connection: "close",
+        lastDisconnect: { error: transientErr },
+      });
+
+      expect(driver.getStatus().state).toBe("ERROR");
+
+      // Cooldown recovery should trigger a new connect() attempt after reconnectCooldownMs
+      await vi.waitFor(() => {
+        expect(connectCount).toBe(3);
+      });
+
+      // If still failing during cooldown, it returns to ERROR and schedules another cooldown
+      ev.emit("connection.update", {
+        connection: "close",
+        lastDisconnect: { error: transientErr },
+      });
+      expect(driver.getStatus().state).toBe("ERROR");
+
+      await vi.waitFor(() => {
+        expect(connectCount).toBe(4);
+      });
+
+      // When network recovers, connection.open transitions to CONNECTED and resets reconnectAttempt
+      ev.emit("connection.update", { connection: "open" });
+      expect(driver.getStatus().state).toBe("CONNECTED");
+      expect(driver.getStatus().connected).toBe(true);
+    } finally {
+      await driver.disconnect();
+      rmSync(tempParent, { recursive: true, force: true });
+    }
+  });
+
+  it("does not schedule cooldown reconnect on permanent loggedOut (401) when autoPurgeOnLogout is false", async () => {
+    const tempParent = mkdtempSync(join(tmpdir(), "auth-baileys-no-cooldown-401-"));
+    const authDir = join(tempParent, "creds");
+    const { sock, ev } = createMockSocket();
+
+    let connectCount = 0;
+    const driver = new BaileysDriver({
+      authDir,
+      autoPurgeOnLogout: false,
+      reconnectInitialDelayMs: 5,
+      reconnectMaxAttempts: 1,
+      reconnectCooldownMs: 15,
+      authStateLoader: vi.fn().mockResolvedValue({
+        state: {} as AuthenticationState,
+        saveCreds: vi.fn(),
+      }),
+      socketFactory: vi.fn().mockImplementation(() => {
+        connectCount += 1;
+        return sock;
+      }) as unknown as (config: UserFacingSocketConfig) => WASocket,
+    });
+
+    try {
+      await driver.connect();
+      expect(connectCount).toBe(1);
+      ev.emit("connection.update", { connection: "open" });
+
+      const logoutErr = Object.assign(new Error("Logged out"), {
+        output: { statusCode: 401 },
+      });
+      ev.emit("connection.update", {
+        connection: "close",
+        lastDisconnect: { error: logoutErr },
+      });
+
+      expect(driver.getStatus().state).toBe("UNPAIRED");
+      await new Promise((r) => setTimeout(r, 50));
+      expect(connectCount).toBe(1);
+    } finally {
+      await driver.disconnect();
+      rmSync(tempParent, { recursive: true, force: true });
+    }
+  });
+
   describe("BoundedRetryCounterCache", () => {
     it("tracks retry counts and locks when reaching maxRetries without deletion", () => {
       const cache = new BoundedRetryCounterCache({ maxRetries: 3 });
@@ -1862,6 +1981,97 @@ describe("BaileysDriver", () => {
             },
           },
         });
+      } finally {
+        await driver.disconnect();
+        rmSync(tempParent, { recursive: true, force: true });
+      }
+    });
+  });
+
+  describe("WA Web protocol version resolution", () => {
+    it("resolves version via versionFetcher, caches it across reconnects, and invalidates cache on 405", async () => {
+      const tempParent = mkdtempSync(join(tmpdir(), "baileys-version-test-"));
+      const authDir = join(tempParent, "baileys-auth");
+      const { sock, ev } = createMockSocket();
+      const socketFactory = vi.fn().mockReturnValue(sock);
+      const versionFetcher = vi
+        .fn<() => Promise<[number, number, number] | undefined>>()
+        .mockResolvedValueOnce([2, 3000, 1056918234])
+        .mockResolvedValueOnce([2, 3000, 1056999999]);
+
+      const driver = new BaileysDriver({
+        authDir,
+        socketFactory: socketFactory as unknown as (config: UserFacingSocketConfig) => WASocket,
+        authStateLoader: async () => ({
+          state: { creds: {}, keys: {} } as unknown as AuthenticationState,
+          saveCreds: vi.fn().mockResolvedValue(undefined),
+        }),
+        versionFetcher,
+        autoReconnect: false,
+      });
+
+      try {
+        await driver.connect();
+        expect(versionFetcher).toHaveBeenCalledTimes(1);
+        expect(socketFactory).toHaveBeenLastCalledWith(
+          expect.objectContaining({
+            version: [2, 3000, 1056918234],
+          }),
+        );
+
+        // Non-405 disconnect keeps cached version
+        ev.emit("connection.update", {
+          connection: "close",
+          lastDisconnect: { error: { output: { statusCode: 500 }, message: "Transient" } },
+        });
+        await driver.connect();
+        expect(versionFetcher).toHaveBeenCalledTimes(1);
+
+        // 405 disconnect invalidates cached version
+        ev.emit("connection.update", {
+          connection: "close",
+          lastDisconnect: { error: { output: { statusCode: 405 }, message: "Connection Failure" } },
+        });
+        await driver.connect();
+        expect(versionFetcher).toHaveBeenCalledTimes(2);
+        expect(socketFactory).toHaveBeenLastCalledWith(
+          expect.objectContaining({
+            version: [2, 3000, 1056999999],
+          }),
+        );
+      } finally {
+        await driver.disconnect();
+        rmSync(tempParent, { recursive: true, force: true });
+      }
+    });
+
+    it("passes explicit version option without calling versionFetcher", async () => {
+      const tempParent = mkdtempSync(join(tmpdir(), "baileys-explicit-version-"));
+      const authDir = join(tempParent, "baileys-auth");
+      const { sock } = createMockSocket();
+      const socketFactory = vi.fn().mockReturnValue(sock);
+      const versionFetcher = vi.fn();
+
+      const driver = new BaileysDriver({
+        authDir,
+        socketFactory: socketFactory as unknown as (config: UserFacingSocketConfig) => WASocket,
+        authStateLoader: async () => ({
+          state: { creds: {}, keys: {} } as unknown as AuthenticationState,
+          saveCreds: vi.fn().mockResolvedValue(undefined),
+        }),
+        version: [2, 3000, 1056000001],
+        versionFetcher,
+        autoReconnect: false,
+      });
+
+      try {
+        await driver.connect();
+        expect(versionFetcher).not.toHaveBeenCalled();
+        expect(socketFactory).toHaveBeenCalledWith(
+          expect.objectContaining({
+            version: [2, 3000, 1056000001],
+          }),
+        );
       } finally {
         await driver.disconnect();
         rmSync(tempParent, { recursive: true, force: true });

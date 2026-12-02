@@ -13,6 +13,13 @@ import {
 
 const { MessageMedia } = pkg;
 
+export interface WWebJSDownloadedMedia {
+  readonly mimetype?: string;
+  readonly data?: string;
+  readonly filename?: string | null;
+  readonly filesize?: number | null;
+}
+
 export interface WWebJSMessageLike {
   readonly id: {
     readonly id?: string;
@@ -31,8 +38,11 @@ export interface WWebJSMessageLike {
   readonly _data?: {
     readonly filehash?: string;
     readonly mediaKey?: string;
+    readonly size?: number;
   };
   readonly hasQuotedMsg?: boolean;
+  readonly downloadMedia?: () => Promise<WWebJSDownloadedMedia | undefined>;
+  readonly getQuotedMessage?: () => Promise<WWebJSMessageLike | undefined>;
   readonly duration?: string;
   readonly location?: {
     readonly latitude?: number;
@@ -129,6 +139,45 @@ export function mapWWebJSTypeToMessageType(type: string): MessageType {
   }
 }
 
+function extractWWebJSMediaAttachment(
+  sourceMsg: WWebJSMessageLike,
+  caption?: string,
+): MediaAttachment | undefined {
+  if (!sourceMsg.hasMedia) {
+    return undefined;
+  }
+
+  const msgType = mapWWebJSTypeToMessageType(sourceMsg.type);
+  const defaultMime =
+    msgType === "image"
+      ? "image/jpeg"
+      : msgType === "video"
+        ? "video/mp4"
+        : msgType === "audio"
+          ? "audio/ogg"
+          : msgType === "sticker"
+            ? "image/webp"
+            : "application/octet-stream";
+
+  const rawDigest =
+    sourceMsg.filehash ??
+    sourceMsg._data?.filehash ??
+    sourceMsg.mediaKey ??
+    sourceMsg._data?.mediaKey;
+  const digest = normalizeMediaDigest(rawDigest);
+  const sizeBytes =
+    typeof sourceMsg._data?.size === "number" && sourceMsg._data.size >= 0
+      ? sourceMsg._data.size
+      : undefined;
+
+  return {
+    mimeType: defaultMime,
+    digest,
+    ...(sizeBytes !== undefined ? { sizeBytes } : {}),
+    ...(caption !== undefined ? { caption } : {}),
+  };
+}
+
 /**
  * Maps WWebJS message to normalized InboundMessage DTO with dedup hash.
  *
@@ -140,6 +189,7 @@ export function mapWWebJSMessageToInbound(
   msg: WWebJSMessageLike,
   selfJid?: string,
   groupParticipants?: string[],
+  quotedMsg?: WWebJSMessageLike,
 ): InboundMessage | null {
   const messageId = msg.id?.id ?? msg.id?._serialized;
   if (!messageId || !msg.from) {
@@ -160,25 +210,13 @@ export function mapWWebJSMessageToInbound(
   const type = mapWWebJSTypeToMessageType(msg.type);
   const textBody = msg.body && msg.body.length > 0 ? msg.body : undefined;
 
-  let media: MediaAttachment | undefined;
-  if (msg.hasMedia) {
-    const defaultMime =
-      type === "image"
-        ? "image/jpeg"
-        : type === "video"
-          ? "video/mp4"
-          : type === "audio"
-            ? "audio/ogg"
-            : "application/octet-stream";
-
-    const rawDigest = msg.filehash ?? msg._data?.filehash ?? msg.mediaKey ?? msg._data?.mediaKey;
-    const digest = normalizeMediaDigest(rawDigest);
-
-    media = {
-      mimeType: defaultMime,
-      digest,
-      caption: textBody,
-    };
+  // INVARIANT: If message is text quoting a media attachment (e.g. !s command replying
+  // to a photo, video, or sticker), populate media metadata from the quoted message
+  // to maintain parity with BaileysDriver.
+  let media = extractWWebJSMediaAttachment(msg, textBody);
+  if (!media && quotedMsg) {
+    const quotedCaption = quotedMsg.body && quotedMsg.body.length > 0 ? quotedMsg.body : undefined;
+    media = extractWWebJSMediaAttachment(quotedMsg, quotedCaption);
   }
 
   const dedupHash = calculateDedupHash({

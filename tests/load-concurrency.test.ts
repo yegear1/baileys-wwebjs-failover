@@ -376,11 +376,12 @@ describe("End-to-End Load & Sustained Queue Concurrency Verification", () => {
     const copiesPerMessage = 8; // 25 * 8 = 200 concurrent incoming events
 
     try {
-      const fixedBaseTimestamp = 1700000000; // in seconds
+      const uniqueRunTag = `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+      const fixedBaseTimestamp = Math.floor(Date.now() / 1000); // in seconds
       const concurrentEmits: Promise<void>[] = [];
 
       for (let u = 0; u < uniqueCount; u++) {
-        const textBody = `Unique inbound payload #${u}`;
+        const textBody = `Unique inbound payload #${u} (${uniqueRunTag})`;
         const remoteJid = `551188888${String(u).padStart(4, "0")}@s.whatsapp.net`;
         const senderJid = remoteJid;
         const timestamp = fixedBaseTimestamp + u * 20;
@@ -494,15 +495,16 @@ describe("End-to-End Load & Sustained Queue Concurrency Verification", () => {
       }
 
       // 2. Concurrent Inbound Message Stream
+      const uniqueInboundTag = `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
       for (let i = 0; i < messageCount; i++) {
         const rawMsg = {
           id: `bidi_in_${i}`,
           remoteJid: `551196666${String(i).padStart(4, "0")}@s.whatsapp.net`,
           senderJid: `551196666${String(i).padStart(4, "0")}@s.whatsapp.net`,
-          timestamp: 1700000000 + i * 20,
+          timestamp: Math.floor(Date.now() / 1000) + i * 20,
           fromMe: false,
           type: "text" as const,
-          textBody: `Bidirectional inbound ${i}`,
+          textBody: `Bidirectional inbound ${i} (${uniqueInboundTag})`,
         };
         const hash = calculateDedupHash(rawMsg);
         operations.push(

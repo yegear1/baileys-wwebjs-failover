@@ -423,14 +423,15 @@ describe("E2E Smoke & Resilience Verification (Real Redis)", () => {
       const queueManager = app.getQueueManager();
       const publisher = queueManager.getPublisher();
 
+      const uniqueRunTag = `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
       const rawMsg = {
         id: "msg_live_dedup_001",
         remoteJid: "5511999998888@c.us",
         senderJid: "5511999998888@c.us",
-        timestamp: 1700000000,
+        timestamp: Math.floor(Date.now() / 1000),
         fromMe: false,
         type: "text" as const,
-        textBody: "Real Redis deduplication test message",
+        textBody: `Real Redis deduplication test message ${uniqueRunTag}`,
       };
 
       const hash = calculateDedupHash(rawMsg);
@@ -466,7 +467,7 @@ describe("E2E Smoke & Resilience Verification (Real Redis)", () => {
       if (popped) {
         const parsed = JSON.parse(popped);
         expect(parsed.id).toBe("msg_live_dedup_001");
-        expect(parsed.textBody).toBe("Real Redis deduplication test message");
+        expect(parsed.textBody).toBe(`Real Redis deduplication test message ${uniqueRunTag}`);
       }
     } finally {
       await directClient.quit?.();

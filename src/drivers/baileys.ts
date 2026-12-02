@@ -5,12 +5,15 @@ import makeWASocket, {
   type ConnectionState,
   DisconnectReason,
   downloadMediaMessage,
+  fetchLatestBaileysVersion,
+  fetchLatestWaWebVersion,
   jidDecode,
   proto,
   type UserFacingSocketConfig,
   useMultiFileAuthState,
   type WAMessage,
   type WASocket,
+  type WAVersion,
 } from "@whiskeysockets/baileys";
 import type { Logger } from "pino";
 import type { EngineStatus, IWhatsAppDriver, PresenceState } from "../contracts/driver.js";
@@ -192,6 +195,12 @@ export interface BaileysDriverOptions {
    */
   readonly reconnectMaxDelayMs?: number;
   /**
+   * Cooldown interval in milliseconds before attempting recovery reconnect after
+   * auto-reconnect attempts are exhausted (ERROR state). Set to 0 to disable.
+   * Default: 60,000 ms.
+   */
+  readonly reconnectCooldownMs?: number;
+  /**
    * Optional custom media downloader for testing or custom media fetch pipelines.
    */
   readonly mediaDownloader?: (msg: proto.IWebMessageInfo) => Promise<Buffer | null>;
@@ -229,6 +238,31 @@ export interface BaileysDriverOptions {
    * Group metadata socket query timeout in milliseconds. Default: 5,000 ms (5 seconds).
    */
   readonly groupMetadataTimeoutMs?: number;
+  /**
+   * Explicit WhatsApp Web protocol version tuple [major, minor, patch] to pass to Baileys.
+   * When omitted, BaileysDriver dynamically fetches the latest WA Web version to prevent HTTP 405 rejections.
+   */
+  readonly version?: WAVersion;
+  /**
+   * Custom async resolver for the WhatsApp Web protocol version.
+   */
+  readonly versionFetcher?: () => Promise<WAVersion | undefined>;
+  /**
+   * Cache TTL in milliseconds for the dynamically fetched WA Web version. Default: 3,600,000 ms (1 hour).
+   */
+  readonly versionCacheTtlMs?: number;
+}
+
+function parseWaWebVersion(raw?: string): WAVersion | undefined {
+  if (!raw) return undefined;
+  const parts = raw
+    .trim()
+    .split(/[.,]/)
+    .map((part) => Number.parseInt(part.trim(), 10));
+  if (parts.length !== 3 || parts.some((num) => !Number.isInteger(num) || num <= 0)) {
+    return undefined;
+  }
+  return [parts[0] as number, parts[1] as number, parts[2] as number];
 }
 
 export class BaileysSendTimeoutError extends Error {
@@ -266,6 +300,7 @@ export class BaileysDriver implements IWhatsAppDriver {
   private readonly reconnectMaxAttempts: number;
   private readonly reconnectInitialDelayMs: number;
   private readonly reconnectMaxDelayMs: number;
+  private readonly reconnectCooldownMs: number;
   private readonly mediaDownloader:
     | ((msg: proto.IWebMessageInfo) => Promise<Buffer | null>)
     | undefined;
@@ -279,6 +314,10 @@ export class BaileysDriver implements IWhatsAppDriver {
   private readonly messageStore = new Map<string, { message: proto.IMessage; remoteJid: string }>();
   private readonly groupMetadataCacheTtlMs: number;
   private readonly groupMetadataTimeoutMs: number;
+  private readonly explicitVersion: WAVersion | undefined;
+  private readonly versionFetcher: (() => Promise<WAVersion | undefined>) | undefined;
+  private readonly versionCacheTtlMs: number;
+  private cachedVersion: { version: WAVersion; expiresAt: number } | null = null;
   private readonly groupMetadataCache = new Map<
     string,
     { participants: string[]; expiresAt: number }
@@ -316,6 +355,7 @@ export class BaileysDriver implements IWhatsAppDriver {
     this.reconnectMaxAttempts = options.reconnectMaxAttempts ?? 5;
     this.reconnectInitialDelayMs = options.reconnectInitialDelayMs ?? 1000;
     this.reconnectMaxDelayMs = options.reconnectMaxDelayMs ?? 30000;
+    this.reconnectCooldownMs = options.reconnectCooldownMs ?? 60000;
     this.mediaDownloader = options.mediaDownloader;
     this.maxMediaDownloadSizeBytes = options.maxMediaDownloadSizeBytes ?? 16 * 1024 * 1024;
     this.maxMsgRetryCount = options.maxMsgRetryCount ?? 3;
@@ -331,6 +371,13 @@ export class BaileysDriver implements IWhatsAppDriver {
       (process.env.GROUP_METADATA_TIMEOUT_MS
         ? Number.parseInt(process.env.GROUP_METADATA_TIMEOUT_MS, 10)
         : 5000);
+    this.explicitVersion = options.version ?? parseWaWebVersion(process.env.WA_WEB_VERSION);
+    this.versionCacheTtlMs = options.versionCacheTtlMs ?? 3600 * 1000;
+    // INVARIANT: Skip live network version fetches when a mock socketFactory is injected
+    // unless a custom versionFetcher is explicitly supplied, keeping unit tests hermetic.
+    this.versionFetcher =
+      options.versionFetcher ??
+      (options.socketFactory ? undefined : () => this.fetchLatestWaWebVersionWithFallback());
   }
 
   public storeMessage(id: string, remoteJid: string, message: proto.IMessage): void {
@@ -408,9 +455,12 @@ export class BaileysDriver implements IWhatsAppDriver {
       connected: false,
     });
 
+    const resolvedVersion = await this.resolveWaWebVersion();
+
     const sock = this.socketFactory({
       auth: state,
       printQRInTerminal: false,
+      ...(resolvedVersion ? { version: resolvedVersion } : {}),
       logger: this.logger.child({ engine: "baileys" }) as unknown as NonNullable<
         UserFacingSocketConfig["logger"]
       >,
@@ -596,6 +646,16 @@ export class BaileysDriver implements IWhatsAppDriver {
     const isLoggedOut = statusCode === DisconnectReason.loggedOut;
     const errorMessage = error instanceof Error ? error.message : undefined;
 
+    // INVARIANT: HTTP 405 indicates WhatsApp rejected the client revision during handshake;
+    // invalidate cached WA Web version so the next reconnect fetches the latest revision.
+    if (statusCode === 405 && this.cachedVersion) {
+      this.cachedVersion = null;
+      this.logger.warn(
+        { statusCode },
+        "Baileys handshake rejected with HTTP 405; invalidated cached WA Web version",
+      );
+    }
+
     if (isLoggedOut && this.autoPurgeOnLogout) {
       this.authState = null;
       this.recentSessionHeals.clear();
@@ -667,6 +727,7 @@ export class BaileysDriver implements IWhatsAppDriver {
         connected: false,
         error: `Auto-reconnect failed after ${this.reconnectAttempt} attempts`,
       });
+      this.scheduleCooldownReconnect();
       return;
     }
 
@@ -687,17 +748,41 @@ export class BaileysDriver implements IWhatsAppDriver {
       "Scheduling transient Baileys reconnect with exponential backoff",
     );
 
+    this.scheduleReconnectAttempt(delay, "Baileys auto-reconnect attempt failed");
+  }
+
+  private scheduleCooldownReconnect(): void {
+    if (this.reconnectCooldownMs <= 0 || this.isIntentionalDisconnect || !this.autoReconnect) {
+      return;
+    }
+
+    // INVARIANT: Retain reconnectAttempt >= reconnectMaxAttempts until connection === "open"
+    // so persistent outages probe once per cooldown interval rather than bursting rapid retries.
+    this.logger.info(
+      { cooldownMs: this.reconnectCooldownMs },
+      "Scheduling Baileys cooldown recovery reconnect from ERROR state",
+    );
+
+    this.scheduleReconnectAttempt(
+      this.reconnectCooldownMs,
+      "Baileys cooldown recovery reconnect attempt failed",
+    );
+  }
+
+  private scheduleReconnectAttempt(delayMs: number, failureLogMessage: string): void {
     this.reconnectTimer = setTimeout(async () => {
-      if (this.isIntentionalDisconnect) return;
+      if (this.isIntentionalDisconnect || !this.autoReconnect || this.status.connected) {
+        return;
+      }
       try {
         await this.connect();
       } catch (err) {
-        this.logger.warn({ err }, "Baileys auto-reconnect attempt failed");
+        this.logger.warn({ err }, failureLogMessage);
         if (!this.status.connected && !this.isIntentionalDisconnect) {
           this.scheduleReconnect(undefined, err instanceof Error ? err.message : String(err));
         }
       }
-    }, delay);
+    }, delayMs);
     this.reconnectTimer.unref?.();
   }
 
@@ -1081,6 +1166,73 @@ export class BaileysDriver implements IWhatsAppDriver {
     }
 
     await this.healSignalSession(targetJid, remoteJid, stubError, webMsg.key.id ?? undefined);
+  }
+
+  private async resolveWaWebVersion(): Promise<WAVersion | undefined> {
+    if (this.explicitVersion) {
+      return this.explicitVersion;
+    }
+
+    if (!this.versionFetcher) {
+      return undefined;
+    }
+
+    const now = Date.now();
+    if (this.cachedVersion && this.cachedVersion.expiresAt > now) {
+      return this.cachedVersion.version;
+    }
+
+    try {
+      const fetched = await this.versionFetcher();
+      if (fetched) {
+        this.cachedVersion = {
+          version: fetched,
+          expiresAt: now + this.versionCacheTtlMs,
+        };
+        this.logger.info({ version: fetched }, "Resolved WA Web protocol version for Baileys");
+        return fetched;
+      }
+    } catch (err) {
+      this.logger.warn(
+        { err },
+        "Failed to resolve WA Web protocol version; falling back to Baileys default",
+      );
+    }
+
+    return undefined;
+  }
+
+  private async fetchLatestWaWebVersionWithFallback(): Promise<WAVersion | undefined> {
+    try {
+      const waWeb = await fetchLatestWaWebVersion({ timeout: 5000 });
+      if (waWeb.isLatest && Array.isArray(waWeb.version) && waWeb.version.length === 3) {
+        return waWeb.version;
+      }
+      this.logger.warn(
+        { err: waWeb.error },
+        "fetchLatestWaWebVersion did not return latest revision; trying fetchLatestBaileysVersion",
+      );
+    } catch (err) {
+      this.logger.warn(
+        { err },
+        "fetchLatestWaWebVersion threw; trying fetchLatestBaileysVersion fallback",
+      );
+    }
+
+    try {
+      const baileysLatest = await fetchLatestBaileysVersion({ timeout: 5000 });
+      if (
+        baileysLatest.isLatest &&
+        Array.isArray(baileysLatest.version) &&
+        baileysLatest.version.length === 3
+      ) {
+        return baileysLatest.version;
+      }
+    } catch (err) {
+      this.logger.warn({ err }, "fetchLatestBaileysVersion fallback failed");
+    }
+
+    return undefined;
   }
 
   private normalizeJid(recipient: string): string {

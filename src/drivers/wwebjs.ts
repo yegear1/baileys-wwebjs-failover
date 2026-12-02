@@ -153,6 +153,10 @@ export interface WWebJSDriverOptions {
    * Group participants cache TTL in milliseconds. Default: 300,000 ms (5 minutes).
    */
   readonly groupMetadataCacheTtlMs?: number;
+  /**
+   * Maximum inbound media download size in bytes. Default: 16 MiB.
+   */
+  readonly maxMediaDownloadSizeBytes?: number;
 }
 
 interface PairingSession {
@@ -291,6 +295,7 @@ export class WWebJSDriver implements IWhatsAppDriver {
   private readonly pairingPersistDelayMs: number;
   private readonly pairingQrWaitMs: number;
   private readonly groupMetadataCacheTtlMs: number;
+  private readonly maxMediaDownloadSizeBytes: number;
   private readonly groupMetadataCache = new Map<
     string,
     { participants: string[]; expiresAt: number }
@@ -341,6 +346,7 @@ export class WWebJSDriver implements IWhatsAppDriver {
     this.pairingPersistDelayMs = options.pairingPersistDelayMs ?? 5000;
     this.pairingQrWaitMs = options.pairingQrWaitMs ?? 30_000;
     this.groupMetadataCacheTtlMs = options.groupMetadataCacheTtlMs ?? 5 * 60 * 1000;
+    this.maxMediaDownloadSizeBytes = options.maxMediaDownloadSizeBytes ?? 16 * 1024 * 1024;
   }
 
   public getStatus(): EngineStatus {
@@ -378,10 +384,20 @@ export class WWebJSDriver implements IWhatsAppDriver {
         } else {
           await chat.clearState?.();
         }
-      } else if (state === "composing" && this.client.sendPresenceAvailable) {
+        return;
+      }
+      if (state === "composing" && this.client.sendPresenceAvailable) {
         await this.client.sendPresenceAvailable();
       }
     } catch (err) {
+      if (state === "composing" && this.client.sendPresenceAvailable) {
+        try {
+          await this.client.sendPresenceAvailable();
+          return;
+        } catch {
+          // Fall through to warn log with original error
+        }
+      }
       this.logger.warn({ err, to, state }, "Failed to send presence state in WWebJS");
     }
   }
@@ -653,60 +669,72 @@ export class WWebJSDriver implements IWhatsAppDriver {
     rawMessage?: unknown,
     staleFallback?: string[],
   ): Promise<string[] | undefined> {
-    try {
-      let rawParticipants: unknown[] | undefined;
+    let rawParticipants: unknown[] | undefined;
+    let lastError: unknown;
 
-      if (
-        rawMessage &&
-        typeof rawMessage === "object" &&
-        "getChat" in rawMessage &&
-        typeof (rawMessage as { getChat: unknown }).getChat === "function"
-      ) {
+    if (
+      rawMessage &&
+      typeof rawMessage === "object" &&
+      "getChat" in rawMessage &&
+      typeof (rawMessage as { getChat: unknown }).getChat === "function"
+    ) {
+      try {
         const chat = await (
           rawMessage as { getChat: () => Promise<{ participants?: unknown[] }> }
         ).getChat();
         if (chat && Array.isArray(chat.participants)) {
           rawParticipants = chat.participants;
         }
+      } catch (err) {
+        lastError = err;
       }
+    }
 
-      if (!rawParticipants && this.client && typeof this.client.getChatById === "function") {
+    if (!rawParticipants && this.client && typeof this.client.getChatById === "function") {
+      try {
         const chat = await (
           this.client as { getChatById: (id: string) => Promise<{ participants?: unknown[] }> }
         ).getChatById(chatId);
         if (chat && Array.isArray(chat.participants)) {
           rawParticipants = chat.participants;
         }
+      } catch (err) {
+        lastError = err;
       }
+    }
 
-      if (rawParticipants) {
-        const participants = rawParticipants
-          .map((p) => {
-            if (typeof p === "string") return normalizeToCanonicalJid(p);
-            if (p && typeof p === "object") {
-              const obj = p as { id?: { _serialized?: string } | string; _serialized?: string };
-              if (obj.id) {
-                const idVal =
-                  typeof obj.id === "object" && obj.id !== null ? obj.id._serialized : obj.id;
-                if (idVal) return normalizeToCanonicalJid(String(idVal));
-              }
-              if (obj._serialized) {
-                return normalizeToCanonicalJid(obj._serialized);
-              }
+    if (rawParticipants) {
+      const participants = rawParticipants
+        .map((p) => {
+          if (typeof p === "string") return normalizeToCanonicalJid(p);
+          if (p && typeof p === "object") {
+            const obj = p as { id?: { _serialized?: string } | string; _serialized?: string };
+            if (obj.id) {
+              const idVal =
+                typeof obj.id === "object" && obj.id !== null ? obj.id._serialized : obj.id;
+              if (idVal) return normalizeToCanonicalJid(String(idVal));
             }
-            return undefined;
-          })
-          .filter((id): id is string => Boolean(id));
+            if (obj._serialized) {
+              return normalizeToCanonicalJid(obj._serialized);
+            }
+          }
+          return undefined;
+        })
+        .filter((id): id is string => Boolean(id));
 
-        this.groupMetadataCache.set(chatId, {
-          participants,
-          expiresAt: Date.now() + this.groupMetadataCacheTtlMs,
-        });
+      this.groupMetadataCache.set(chatId, {
+        participants,
+        expiresAt: Date.now() + this.groupMetadataCacheTtlMs,
+      });
 
-        return participants;
-      }
-    } catch (err) {
-      this.logger.warn({ err, chatId }, "Failed to resolve group participants in WWebJS driver");
+      return participants;
+    }
+
+    if (lastError) {
+      this.logger.warn(
+        { err: lastError, chatId },
+        "Failed to resolve group participants in WWebJS driver",
+      );
     }
 
     return staleFallback;
@@ -1211,8 +1239,39 @@ export class WWebJSDriver implements IWhatsAppDriver {
         groupParticipants = await this.getGroupParticipants(msgObj.from, rawMessage);
       }
 
-      const inbound = mapWWebJSMessageToInbound(msgObj, selfJid, groupParticipants);
+      let quotedMsg: WWebJSMessageLike | undefined;
+      if (
+        !msgObj.hasMedia &&
+        msgObj.hasQuotedMsg &&
+        typeof msgObj.getQuotedMessage === "function"
+      ) {
+        try {
+          quotedMsg = await msgObj.getQuotedMessage();
+        } catch (err) {
+          this.logger.warn(
+            { err, msgId: msgObj.id?.id ?? msgObj.id?._serialized },
+            "Failed to resolve quoted message in WWebJS driver",
+          );
+        }
+      }
+
+      const inbound = mapWWebJSMessageToInbound(msgObj, selfJid, groupParticipants, quotedMsg);
       if (inbound) {
+        // INVARIANT: Automatically ingest media buffers (including quoted stickers/photos/videos)
+        // and populate base64 data so downstream workers receive parity with BaileysDriver.
+        if (inbound.media && !inbound.media.data) {
+          const downloaded = await this.downloadInboundMedia(msgObj, quotedMsg);
+          if (downloaded) {
+            inbound.media = {
+              ...inbound.media,
+              data: downloaded.data,
+              ...(downloaded.mimeType ? { mimeType: downloaded.mimeType } : {}),
+              ...(downloaded.filename ? { filename: downloaded.filename } : {}),
+              ...(downloaded.sizeBytes !== undefined ? { sizeBytes: downloaded.sizeBytes } : {}),
+            };
+          }
+        }
+
         for (const handler of this.messageHandlers) {
           try {
             await handler(inbound);
@@ -1376,6 +1435,75 @@ export class WWebJSDriver implements IWhatsAppDriver {
     if (!health.isHealthy) {
       this.logger.warn({ health }, "Periodic Chromium health check reported unhealthy state");
       this.handleUnexpectedBrowserTermination(health.error ?? "Periodic health check failed");
+    }
+  }
+
+  private async downloadInboundMedia(
+    msgObj: WWebJSMessageLike,
+    quotedMsg?: WWebJSMessageLike,
+  ): Promise<{
+    data: string;
+    mimeType?: string;
+    filename?: string;
+    sizeBytes?: number;
+  } | null> {
+    const targetMsg = msgObj.hasMedia ? msgObj : quotedMsg?.hasMedia ? quotedMsg : undefined;
+    if (!targetMsg || typeof targetMsg.downloadMedia !== "function") {
+      return null;
+    }
+
+    const declaredSize = targetMsg._data?.size;
+    if (typeof declaredSize === "number" && declaredSize > this.maxMediaDownloadSizeBytes) {
+      this.logger.warn(
+        {
+          msgId: targetMsg.id?.id ?? targetMsg.id?._serialized,
+          sizeNum: declaredSize,
+          max: this.maxMediaDownloadSizeBytes,
+        },
+        "WWebJS inbound media exceeds maximum download size; skipping buffer download",
+      );
+      return null;
+    }
+
+    try {
+      const downloaded = await targetMsg.downloadMedia();
+      if (
+        !downloaded?.data ||
+        typeof downloaded.data !== "string" ||
+        downloaded.data.length === 0
+      ) {
+        return null;
+      }
+
+      const actualSize =
+        typeof downloaded.filesize === "number" && downloaded.filesize >= 0
+          ? downloaded.filesize
+          : Buffer.byteLength(downloaded.data, "base64");
+
+      if (actualSize > this.maxMediaDownloadSizeBytes) {
+        this.logger.warn(
+          {
+            msgId: targetMsg.id?.id ?? targetMsg.id?._serialized,
+            sizeNum: actualSize,
+            max: this.maxMediaDownloadSizeBytes,
+          },
+          "WWebJS downloaded media exceeds maximum size; discarding buffer",
+        );
+        return null;
+      }
+
+      return {
+        data: downloaded.data,
+        ...(downloaded.mimetype ? { mimeType: downloaded.mimetype } : {}),
+        ...(downloaded.filename ? { filename: downloaded.filename } : {}),
+        ...(actualSize >= 0 ? { sizeBytes: actualSize } : {}),
+      };
+    } catch (err) {
+      this.logger.warn(
+        { err, msgId: targetMsg.id?.id ?? targetMsg.id?._serialized },
+        "Failed to download media buffer for inbound message in WWebJS",
+      );
+      return null;
     }
   }
 

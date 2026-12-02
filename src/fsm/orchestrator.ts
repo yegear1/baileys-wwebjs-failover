@@ -315,6 +315,11 @@ export class FailoverOrchestrator {
             { reason },
             "Host WAN connectivity probe failed (network offline); suppressing failover to WWebJS standby",
           );
+          // INVARIANT: Reset circuit breaker when failover is suppressed due to host WAN outage
+          // so PRIMARY_ACTIVE is not permanently wedged in OPEN once connectivity returns.
+          if (this.state === "PRIMARY_ACTIVE") {
+            this.circuitBreaker.reset();
+          }
           return;
         }
       } catch (probeErr) {
@@ -322,6 +327,9 @@ export class FailoverOrchestrator {
           { probeErr, reason },
           "Host WAN connectivity probe threw an error; treating as offline and suppressing failover",
         );
+        if (this.state === "PRIMARY_ACTIVE") {
+          this.circuitBreaker.reset();
+        }
         return;
       }
     }
@@ -634,7 +642,13 @@ export class FailoverOrchestrator {
       }
 
       if (this.state === "PRIMARY_ACTIVE") {
-        if (status.state === "UNPAIRED") {
+        if (status.connected && status.state === "CONNECTED") {
+          if (this.circuitBreaker.getState() === "OPEN") {
+            this.circuitBreaker.reset();
+          } else {
+            this.circuitBreaker.recordSuccess();
+          }
+        } else if (status.state === "UNPAIRED") {
           // INVARIANT: Explicit companion logout (401 / UNPAIRED) is permanent until re-paired;
           // immediately trip the circuit breaker and fail over without waiting for error thresholds.
           this.lastError = status.error ?? "Primary companion device logged out / unpaired";
