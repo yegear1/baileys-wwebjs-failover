@@ -1,4 +1,4 @@
-import type { OutboundMessage } from "../contracts/messages.js";
+import type { OutboundMessage, StickerAudio } from "../contracts/messages.js";
 import type { FailoverOrchestrator } from "../fsm/orchestrator.js";
 import type { FailoverState } from "../fsm/types.js";
 import { logger } from "../index.js";
@@ -102,6 +102,43 @@ export function inferMediaType(
   };
 }
 
+function resolveStickerAudioFromFields(fields: {
+  readonly audio_base64?: string | null | undefined;
+  readonly audioBase64?: string | null | undefined;
+  readonly audio_url?: string | null | undefined;
+  readonly audioUrl?: string | null | undefined;
+  readonly audio_mimetype?: string | null | undefined;
+  readonly audioMimetype?: string | null | undefined;
+  readonly audio_seconds?: number | null | undefined;
+  readonly audioSeconds?: number | null | undefined;
+}): StickerAudio | undefined {
+  const audioBase64 = fields.audio_base64 ?? fields.audioBase64 ?? null;
+  const audioUrl = fields.audio_url ?? fields.audioUrl ?? null;
+  const hasData = typeof audioBase64 === "string" && audioBase64.trim().length > 0;
+  const hasUrl = typeof audioUrl === "string" && audioUrl.trim().length > 0;
+  if (!hasData && !hasUrl) {
+    return undefined;
+  }
+
+  const rawMimetype = fields.audio_mimetype ?? fields.audioMimetype ?? null;
+  const mimeType =
+    typeof rawMimetype === "string" && rawMimetype.trim().length > 0
+      ? rawMimetype.trim()
+      : "audio/ogg; codecs=opus";
+  const rawSeconds = fields.audio_seconds ?? fields.audioSeconds ?? null;
+  const seconds =
+    typeof rawSeconds === "number" && Number.isFinite(rawSeconds)
+      ? Math.max(0, Math.round(rawSeconds))
+      : undefined;
+
+  return {
+    mimeType,
+    ...(hasData ? { data: audioBase64 } : {}),
+    ...(hasUrl ? { url: audioUrl } : {}),
+    ...(seconds !== undefined ? { seconds } : {}),
+  };
+}
+
 /**
  * Normalizes outbound queue payloads accepting both canonical whatsapp-api schemas
  * and native gateway message objects.
@@ -111,11 +148,16 @@ export function normalizeOutboundPayload(raw: unknown): NormalizedOutboundReques
 
   if (isNativeSendPayload(parsed)) {
     const to = parsed.to.trim();
+    const stickerAudio =
+      parsed.type === "sticker"
+        ? (parsed.stickerAudio ?? resolveStickerAudioFromFields(parsed))
+        : undefined;
     const content: OutboundMessage = {
       to,
       type: parsed.type,
       text: parsed.text,
       media: parsed.media,
+      ...(stickerAudio ? { stickerAudio } : {}),
       quotedMessageId: parsed.quotedMessageId ?? undefined,
       stickerName: parsed.stickerName ?? undefined,
       stickerAuthor: parsed.stickerAuthor ?? undefined,
@@ -157,6 +199,7 @@ export function normalizeOutboundPayload(raw: unknown): NormalizedOutboundReques
 
   let type: OutboundMessage["type"] = "text";
   let media = parsed.media;
+  let stickerAudio: StickerAudio | undefined;
 
   if (isSticker) {
     type = "sticker";
@@ -165,6 +208,7 @@ export function normalizeOutboundPayload(raw: unknown): NormalizedOutboundReques
       data: mediaBase64 ?? undefined,
       url: mediaUrl ?? undefined,
     };
+    stickerAudio = resolveStickerAudioFromFields(parsed);
   } else if (mediaBase64 || mediaUrl || media) {
     const resolved = inferMediaType(rawMimetype, mediaUrl, sendAsDocument);
     type = resolved.type;
@@ -182,6 +226,7 @@ export function normalizeOutboundPayload(raw: unknown): NormalizedOutboundReques
     type,
     text: body,
     media,
+    ...(stickerAudio ? { stickerAudio } : {}),
     quotedMessageId: quote ?? undefined,
     ...(stickerName ? { stickerName } : {}),
     ...(stickerAuthor ? { stickerAuthor } : {}),

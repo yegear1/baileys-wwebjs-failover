@@ -100,6 +100,18 @@ export const CanonicalSendPayloadSchema = z.object({
   media_url: z.string().nullable().optional(),
   mediaUrl: z.string().nullable().optional(),
 
+  audio_base64: z.string().nullable().optional(),
+  audioBase64: z.string().nullable().optional(),
+
+  audio_mimetype: z.string().nullable().optional(),
+  audioMimetype: z.string().nullable().optional(),
+
+  audio_seconds: z.coerce.number().nonnegative().nullable().optional(),
+  audioSeconds: z.coerce.number().nonnegative().nullable().optional(),
+
+  audio_url: z.string().nullable().optional(),
+  audioUrl: z.string().nullable().optional(),
+
   send_as_document: z.boolean().optional(),
   sendAsDocument: z.boolean().optional(),
 
@@ -203,6 +215,14 @@ export interface StandardReactPayload {
 export const NativeSendPayloadSchema = OutboundMessageSchema.extend({
   id: z.string().optional(),
   quotedMessageId: z.string().nullable().optional(),
+  audio_base64: z.string().nullable().optional(),
+  audioBase64: z.string().nullable().optional(),
+  audio_mimetype: z.string().nullable().optional(),
+  audioMimetype: z.string().nullable().optional(),
+  audio_seconds: z.coerce.number().nonnegative().nullable().optional(),
+  audioSeconds: z.coerce.number().nonnegative().nullable().optional(),
+  audio_url: z.string().nullable().optional(),
+  audioUrl: z.string().nullable().optional(),
   priority: OutboundPrioritySchema.optional(),
   retryCount: z.coerce.number().int().min(0).optional(),
   lastError: z.string().optional(),
@@ -214,11 +234,11 @@ export type NativeSendPayload = z.infer<typeof NativeSendPayloadSchema>;
  * Discriminated/flexible outbound queue payload accepting both canonical and native schemas.
  */
 export const OutboundQueuePayloadSchema = z.union([
+  NativeSendPayloadSchema,
   CanonicalSendPayloadSchema.extend({
     id: z.string().optional(),
     media: MediaAttachmentSchema.optional(),
   }),
-  NativeSendPayloadSchema,
 ]);
 export type OutboundQueuePayload = z.infer<typeof OutboundQueuePayloadSchema>;
 

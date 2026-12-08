@@ -50,6 +50,63 @@ describe("Outbound Contract Parity (Brain & Gateway Compatibility)", () => {
     expect(normalized.content.quotedMessageId).toBe("parent_msg_1");
     expect(normalized.content.media?.data).toBe(sampleBase64);
     expect(normalized.content.media?.mimeType).toBe("image/webp");
+    expect(normalized.content.stickerAudio).toBeUndefined();
+  });
+
+  it("normalizes canonical audio sticker payload with audio_base64, audio_mimetype, and audio_seconds", () => {
+    const webpBase64 = Buffer.from("RIFF\x24\x00\x00\x00WEBPVP8 ").toString("base64");
+    const audioBase64 = Buffer.from("OggS-fake-opus-stream").toString("base64");
+    const raw = {
+      phone_number: "5511999998888@c.us",
+      is_sticker: true,
+      media_base64: webpBase64,
+      media_mimetype: "image/webp",
+      audio_base64: audioBase64,
+      audio_mimetype: "audio/ogg; codecs=opus",
+      audio_seconds: 3.4,
+    };
+
+    const normalized = normalizeOutboundPayload(raw);
+    expect(normalized.content.type).toBe("sticker");
+    expect(normalized.content.media?.data).toBe(webpBase64);
+    expect(normalized.content.stickerAudio).toEqual({
+      mimeType: "audio/ogg; codecs=opus",
+      data: audioBase64,
+      seconds: 3,
+    });
+  });
+
+  it("normalizes native sticker payload with stickerAudio and ignores empty audio_base64", () => {
+    const webpBase64 = Buffer.from("RIFF\x24\x00\x00\x00WEBPVP8 ").toString("base64");
+    const nativeWithAudio = normalizeOutboundPayload({
+      to: "5511999998888@s.whatsapp.net",
+      type: "sticker",
+      media: {
+        mimeType: "image/webp",
+        data: webpBase64,
+      },
+      stickerAudio: {
+        mimeType: "audio/ogg; codecs=opus",
+        data: "T2dnUwAC",
+        seconds: 4,
+      },
+    });
+    expect(nativeWithAudio.content.stickerAudio).toEqual({
+      mimeType: "audio/ogg; codecs=opus",
+      data: "T2dnUwAC",
+      seconds: 4,
+    });
+
+    const canonicalEmptyAudio = normalizeOutboundPayload({
+      phone_number: "5511999998888@c.us",
+      is_sticker: true,
+      media_base64: webpBase64,
+      media_mimetype: "image/webp",
+      audio_base64: "   ",
+      audio_mimetype: null,
+      audio_seconds: null,
+    });
+    expect(canonicalEmptyAudio.content.stickerAudio).toBeUndefined();
   });
 
   it("normalizes canonical media url payload with mentions and document flag", () => {
@@ -151,6 +208,21 @@ describe("Outbound Mappers Parity", () => {
         },
       }),
     ).toThrow(/strictly expected WebP format/);
+
+    expect(() =>
+      mapOutboundToBaileysContent({
+        to: "5511999998888@s.whatsapp.net",
+        type: "sticker",
+        media: {
+          mimeType: "image/webp",
+          data: Buffer.from("RIFF\x24\x00\x00\x00WEBPVP8 "),
+        },
+        stickerAudio: {
+          mimeType: "audio/ogg; codecs=opus",
+          data: Buffer.alloc(0),
+        },
+      }),
+    ).toThrow(/audio buffer is empty/);
   });
 
   it("maps text with mentions to Baileys content", () => {

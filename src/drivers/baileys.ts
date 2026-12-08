@@ -20,7 +20,16 @@ import type { EngineStatus, IWhatsAppDriver, PresenceState } from "../contracts/
 import type { InboundMessage, MessageReceipt, OutboundMessage } from "../contracts/messages.js";
 import { logger as defaultLogger } from "../index.js";
 import { ensureSecureAuthDirectory, purgeAuthDirectory } from "./auth-utils.js";
-import { mapBaileysMessageToInbound, mapOutboundToBaileysContent } from "./baileys-mapper.js";
+import {
+  ensureAudioStickerProtoSupport,
+  sendAudioStickerViaSocket,
+  wrapAudioStickerForSending,
+} from "./baileys-audio-sticker.js";
+import {
+  mapBaileysMessageToInbound,
+  mapOutboundToBaileysContent,
+  unwrapBaileysMessageContent,
+} from "./baileys-mapper.js";
 
 const STICKER_DIAGNOSTIC_KEY_PATTERN = /sticker|futureproof|associatedchild/i;
 const OMITTED_DIAGNOSTIC_BINARY_KEYS = new Set(["jpegThumbnail", "pngThumbnail"]);
@@ -349,6 +358,7 @@ export class BaileysDriver implements IWhatsAppDriver {
   private bufferingObservedSince: number | undefined = undefined;
 
   constructor(options: BaileysDriverOptions = {}) {
+    ensureAudioStickerProtoSupport();
     this.authDir = options.authDir ?? process.env.AUTH_DIR_BAILEYS ?? "/data/auth/baileys";
     this.logger = options.logger ?? defaultLogger;
     this.socketFactory = options.socketFactory ?? makeWASocket;
@@ -472,6 +482,7 @@ export class BaileysDriver implements IWhatsAppDriver {
       printQRInTerminal: false,
       syncFullHistory: false,
       shouldSyncHistoryMessage: () => false,
+      patchMessageBeforeSending: (message) => wrapAudioStickerForSending(message),
       ...(resolvedVersion ? { version: resolvedVersion } : {}),
       logger: this.logger.child({ engine: "baileys" }) as unknown as NonNullable<
         UserFacingSocketConfig["logger"]
@@ -528,7 +539,6 @@ export class BaileysDriver implements IWhatsAppDriver {
     }
 
     const targetJid = this.normalizeJid(to);
-    const baileysContent = mapOutboundToBaileysContent(content);
 
     let timer: NodeJS.Timeout | undefined;
     try {
@@ -539,6 +549,22 @@ export class BaileysDriver implements IWhatsAppDriver {
         timer.unref?.();
       });
 
+      if (content.type === "sticker" && content.stickerAudio) {
+        const sendAudioStickerPromise = sendAudioStickerViaSocket(this.socket, targetJid, content, {
+          logger: this.logger,
+          mediaUploadTimeoutMs: this.sendMessageTimeoutMs,
+        });
+        const result = await Promise.race([sendAudioStickerPromise, timeoutPromise]);
+        this.storeMessage(result.messageId, targetJid, result.storedMessage);
+        return {
+          id: result.messageId,
+          to,
+          timestamp: Date.now(),
+          status: "SENT",
+        };
+      }
+
+      const baileysContent = mapOutboundToBaileysContent(content);
       const sendPromise = this.socket.sendMessage(targetJid, baileysContent);
       const sent = await Promise.race([sendPromise, timeoutPromise]);
       const messageId = sent?.key?.id ?? randomUUID();
@@ -868,12 +894,7 @@ export class BaileysDriver implements IWhatsAppDriver {
       const rawContent = rawMessage.message;
       if (!rawContent) return null;
 
-      const messageContent =
-        rawContent.ephemeralMessage?.message ??
-        rawContent.viewOnceMessage?.message ??
-        rawContent.viewOnceMessageV2?.message ??
-        rawContent.viewOnceMessageV2Extension?.message ??
-        rawContent;
+      const messageContent = unwrapBaileysMessageContent(rawContent);
 
       const hasDirect = Boolean(
         messageContent.imageMessage ||
@@ -884,12 +905,7 @@ export class BaileysDriver implements IWhatsAppDriver {
       );
 
       const quotedMsg = messageContent.extendedTextMessage?.contextInfo?.quotedMessage;
-      const unwrappedQuoted = quotedMsg
-        ? (quotedMsg.ephemeralMessage?.message ??
-          quotedMsg.viewOnceMessage?.message ??
-          quotedMsg.viewOnceMessageV2?.message ??
-          quotedMsg)
-        : undefined;
+      const unwrappedQuoted = quotedMsg ? unwrapBaileysMessageContent(quotedMsg) : undefined;
 
       const hasQuoted = Boolean(
         unwrappedQuoted?.imageMessage ||

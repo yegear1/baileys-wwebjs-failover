@@ -39,11 +39,20 @@ export const InboundMessageSchema = z.object({
 });
 export type InboundMessage = z.infer<typeof InboundMessageSchema>;
 
+export const StickerAudioSchema = z.object({
+  mimeType: z.string().min(1),
+  data: z.union([z.string(), z.instanceof(Uint8Array)]).optional(),
+  url: z.string().optional(),
+  seconds: z.number().nonnegative().optional(),
+});
+export type StickerAudio = z.infer<typeof StickerAudioSchema>;
+
 export const OutboundMessageSchema = z.object({
   to: z.string().min(1),
   type: z.enum(["text", "image", "video", "audio", "document", "sticker"]),
   text: z.string().optional(),
   media: MediaAttachmentSchema.optional(),
+  stickerAudio: StickerAudioSchema.optional(),
   quotedMessageId: z.string().optional(),
   stickerName: z.string().optional(),
   stickerAuthor: z.string().optional(),

@@ -104,6 +104,30 @@ describe("Message Contracts & Schemas", () => {
     expect(parsed.quotedMessageId).toBe(outbound.quotedMessageId);
   });
 
+  it("validates an outbound audio sticker payload with stickerAudio metadata", () => {
+    const outbound = {
+      to: "5511999999999@s.whatsapp.net",
+      type: "sticker",
+      media: {
+        mimeType: "image/webp",
+        data: "UklGRiQAAABXRUJQ",
+      },
+      stickerAudio: {
+        mimeType: "audio/ogg; codecs=opus",
+        data: "T2dnUwAC",
+        seconds: 3,
+      },
+    };
+
+    const parsed = OutboundMessageSchema.parse(outbound);
+    expect(parsed.type).toBe("sticker");
+    expect(parsed.stickerAudio).toEqual({
+      mimeType: "audio/ogg; codecs=opus",
+      data: "T2dnUwAC",
+      seconds: 3,
+    });
+  });
+
   it("validates message receipt lifecycles", () => {
     const receipt = {
       id: "3EB0ABC1234567890",

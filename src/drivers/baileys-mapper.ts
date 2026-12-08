@@ -53,6 +53,29 @@ function extractMediaAttachment(media: BasicMediaInfo, defaultMime: string): Med
 }
 
 /**
+ * Unwraps ephemeral, view-once, and audioStickerMessage FutureProof containers to expose inner message content.
+ */
+export function unwrapBaileysMessageContent(rawContent: proto.IMessage): proto.IMessage {
+  let current = rawContent;
+  for (let i = 0; i < 5; i++) {
+    const withExtensions = current as proto.IMessage & {
+      audioStickerMessage?: proto.Message.IFutureProofMessage | null;
+    };
+    const inner =
+      current.ephemeralMessage?.message ??
+      current.viewOnceMessage?.message ??
+      current.viewOnceMessageV2?.message ??
+      current.viewOnceMessageV2Extension?.message ??
+      withExtensions.audioStickerMessage?.message;
+    if (!inner) {
+      break;
+    }
+    current = inner;
+  }
+  return current;
+}
+
+/**
  * Maps raw Baileys WebMessageInfo to a normalized InboundMessage DTO with dedup hash.
  *
  * INVARIANT: Every inbound message must have its 10-second bucket deduplication hash calculated
@@ -77,12 +100,7 @@ export function mapBaileysMessageToInbound(
     return null;
   }
 
-  const messageContent =
-    rawContent.ephemeralMessage?.message ??
-    rawContent.viewOnceMessage?.message ??
-    rawContent.viewOnceMessageV2?.message ??
-    rawContent.viewOnceMessageV2Extension?.message ??
-    rawContent;
+  const messageContent = unwrapBaileysMessageContent(rawContent);
 
   let type: MessageType = "unknown";
   let textBody: string | undefined;
@@ -129,11 +147,7 @@ export function mapBaileysMessageToInbound(
   // to a photo or sticker), populate media attachment metadata so workers receive media context.
   if (!media && messageContent.extendedTextMessage?.contextInfo?.quotedMessage) {
     const quoted = messageContent.extendedTextMessage.contextInfo.quotedMessage;
-    const unwrappedQuoted =
-      quoted.ephemeralMessage?.message ??
-      quoted.viewOnceMessage?.message ??
-      quoted.viewOnceMessageV2?.message ??
-      quoted;
+    const unwrappedQuoted = unwrapBaileysMessageContent(quoted);
 
     if (unwrappedQuoted.imageMessage) {
       media = extractMediaAttachment(unwrappedQuoted.imageMessage, "image/jpeg");
@@ -177,28 +191,40 @@ export function mapBaileysMessageToInbound(
   };
 }
 
+export interface BinaryMediaSource {
+  readonly data?: string | Uint8Array | undefined;
+  readonly url?: string | undefined;
+}
+
 /**
- * Resolves media attachment to either a Node.js Buffer or URL object for Baileys.
+ * Resolves media data or URL source to either a Node.js Buffer or URL object for Baileys.
  */
-function resolveMediaPayload(media?: MediaAttachment, type = "media"): Buffer | { url: string } {
-  if (media?.data) {
-    if (typeof media.data === "string") {
-      const parts = media.data.split(";base64,");
-      const cleanBase64 = parts[1] ?? media.data;
+export function resolveMediaDataPayload(
+  source?: BinaryMediaSource,
+  type = "media",
+): Buffer | { url: string } {
+  if (source?.data !== undefined) {
+    if (typeof source.data === "string") {
+      const parts = source.data.split(";base64,");
+      const cleanBase64 = parts[1] ?? source.data;
       return Buffer.from(cleanBase64, "base64");
     }
-    return Buffer.from(media.data);
+    return Buffer.from(source.data);
   }
-  if (media?.url) {
-    if (media.url.startsWith("data:")) {
-      const [, base64] = media.url.split(";base64,");
+  if (source?.url) {
+    if (source.url.startsWith("data:")) {
+      const [, base64] = source.url.split(";base64,");
       if (base64) {
         return Buffer.from(base64, "base64");
       }
     }
-    return { url: media.url };
+    return { url: source.url };
   }
   throw new Error(`Outbound ${type} message requires media.url`);
+}
+
+function resolveMediaPayload(media?: MediaAttachment, type = "media"): Buffer | { url: string } {
+  return resolveMediaDataPayload(media, type);
 }
 
 /**
@@ -249,6 +275,12 @@ export function mapOutboundToBaileysContent(outbound: OutboundMessage): AnyMessa
     case "sticker": {
       const payload = resolveMediaPayload(outbound.media, outbound.type);
       validateWebpPayload(payload, outbound.media?.mimeType);
+      if (outbound.stickerAudio) {
+        const audioPayload = resolveMediaDataPayload(outbound.stickerAudio, "stickerAudio");
+        if (Buffer.isBuffer(audioPayload) && audioPayload.length === 0) {
+          throw new Error("Invalid stickerAudio payload: audio buffer is empty");
+        }
+      }
       return {
         sticker: payload,
         mimetype: outbound.media?.mimeType ?? "image/webp",

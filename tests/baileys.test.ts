@@ -13,11 +13,15 @@ import {
   BaileysDriver,
   BaileysSendTimeoutError,
   BoundedRetryCounterCache,
+  ensureAudioStickerProtoSupport,
   ensureSecureAuthDirectory,
   type InboundMessage,
+  type MessageWithAudioSticker,
   mapBaileysMessageToInbound,
   mapOutboundToBaileysContent,
   purgeAuthDirectory,
+  type StickerMessageWithAudio,
+  wrapAudioStickerForSending,
 } from "../src/index.js";
 
 class MockSocketEventEmitter extends EventEmitter {
@@ -2118,6 +2122,217 @@ describe("BaileysDriver", () => {
         await driver.disconnect();
         rmSync(tempParent, { recursive: true, force: true });
       }
+    });
+  });
+
+  describe("Audio Sticker Protobuf & Outbound Dispatch", () => {
+    it("patches WAProto codecs idempotently for StickerMessage.audioMessage (26) and Message.audioStickerMessage (134)", () => {
+      ensureAudioStickerProtoSupport();
+      ensureAudioStickerProtoSupport();
+
+      const stickerPayload: StickerMessageWithAudio = {
+        url: "https://mmg.whatsapp.net/v/sticker.enc",
+        directPath: "/v/sticker.enc",
+        mimetype: "image/webp",
+        isAnimated: true,
+        premium: 0,
+        emojis: "🔊",
+        audioMessage: {
+          url: "https://mmg.whatsapp.net/v/audio.enc",
+          directPath: "/v/audio.enc",
+          mimetype: "audio/ogg; codecs=opus",
+          ptt: false,
+          seconds: 4,
+        },
+      };
+      const rawMessage: MessageWithAudioSticker = {
+        audioStickerMessage: {
+          message: {
+            stickerMessage: stickerPayload,
+          },
+        },
+      };
+
+      expect(proto.Message.verify(rawMessage as Record<string, unknown>)).toBeNull();
+      const constructed = proto.Message.fromObject(rawMessage as Record<string, unknown>);
+      const encoded = proto.Message.encode(constructed).finish();
+      const rawDecoded = proto.Message.decode(encoded);
+      const decoded = rawDecoded as MessageWithAudioSticker;
+
+      const decodedSticker = decoded.audioStickerMessage?.message?.stickerMessage;
+      expect(decodedSticker?.mimetype).toBe("image/webp");
+      expect(decodedSticker?.isAnimated).toBe(true);
+      expect(decodedSticker?.emojis).toBe("🔊");
+      expect(decodedSticker?.audioMessage?.url).toBe("https://mmg.whatsapp.net/v/audio.enc");
+      expect(decodedSticker?.audioMessage?.mimetype).toBe("audio/ogg; codecs=opus");
+      expect(decodedSticker?.audioMessage?.seconds).toBe(4);
+      expect(decodedSticker?.audioMessage?.ptt).toBe(false);
+
+      const asObj = proto.Message.toObject(rawDecoded) as MessageWithAudioSticker;
+      const objSticker = asObj.audioStickerMessage?.message?.stickerMessage;
+      expect(objSticker?.audioMessage?.seconds).toBe(4);
+    });
+
+    it("wraps stickerMessage with audioMessage (direct and deviceSentMessage) into audioStickerMessage via wrapAudioStickerForSending", () => {
+      const stickerWithAudio: StickerMessageWithAudio = {
+        url: "https://mmg.whatsapp.net/v/sticker.enc",
+        mimetype: "image/webp",
+        isAnimated: true,
+        audioMessage: {
+          url: "https://mmg.whatsapp.net/v/audio.enc",
+          mimetype: "audio/ogg; codecs=opus",
+          seconds: 3,
+        },
+      };
+
+      const wrappedDirect = wrapAudioStickerForSending({
+        stickerMessage: stickerWithAudio,
+      } as proto.IMessage) as MessageWithAudioSticker;
+      expect(wrappedDirect.stickerMessage).toBeUndefined();
+      expect(wrappedDirect.audioStickerMessage?.message?.stickerMessage).toEqual(stickerWithAudio);
+
+      const wrappedDeviceSent = wrapAudioStickerForSending({
+        deviceSentMessage: {
+          destinationJid: "5511999999999@s.whatsapp.net",
+          message: { stickerMessage: stickerWithAudio } as proto.IMessage,
+        },
+      } as proto.IMessage) as MessageWithAudioSticker;
+      expect(
+        wrappedDeviceSent.deviceSentMessage?.message?.audioStickerMessage?.message?.stickerMessage,
+      ).toEqual(stickerWithAudio);
+
+      const plainText = { conversation: "hello" } as proto.IMessage;
+      expect(wrapAudioStickerForSending(plainText)).toBe(plainText);
+    });
+
+    it("uploads WebP sticker + OGG audio track and relays audioStickerMessage wire payload", async () => {
+      const tempParent = mkdtempSync(join(tmpdir(), "baileys-audio-sticker-send-"));
+      const authDir = join(tempParent, "creds");
+      const { sock, ev } = createMockSocket();
+      const uploadedTypes: string[] = [];
+      const waUploadToServerMock = vi.fn(async (_filePath: string, opts: { mediaType: string }) => {
+        uploadedTypes.push(opts.mediaType);
+        return opts.mediaType === "sticker"
+          ? {
+              mediaUrl: "https://mmg.whatsapp.net/v/t62.15575-24/sticker.enc",
+              directPath: "/v/t62.15575-24/sticker.enc",
+            }
+          : {
+              mediaUrl: "https://mmg.whatsapp.net/v/t62.7117-24/audio.enc",
+              directPath: "/v/t62.7117-24/audio.enc",
+            };
+      });
+      const relayMessageMock = vi.fn().mockResolvedValue("relayed-audio-sticker-id");
+      (sock as unknown as { waUploadToServer: unknown }).waUploadToServer = waUploadToServerMock;
+      (sock as unknown as { relayMessage: unknown }).relayMessage = relayMessageMock;
+
+      let capturedPatchHook:
+        | ((msg: proto.IMessage) => proto.IMessage | Promise<proto.IMessage>)
+        | undefined;
+      const socketFactory = vi.fn((cfg: UserFacingSocketConfig) => {
+        capturedPatchHook = cfg.patchMessageBeforeSending as typeof capturedPatchHook;
+        return sock;
+      });
+
+      const driver = new BaileysDriver({
+        authDir,
+        authStateLoader: vi.fn().mockResolvedValue({
+          state: {} as AuthenticationState,
+          saveCreds: vi.fn(),
+        }),
+        socketFactory: socketFactory as unknown as (config: UserFacingSocketConfig) => WASocket,
+      });
+
+      try {
+        await driver.connect();
+        ev.emit("connection.update", { connection: "open" });
+
+        const webpBuffer = Buffer.from("RIFF\x24\x00\x00\x00WEBPVP8 \x10\x00\x00\x00test");
+        const oggBuffer = Buffer.from("OggS\x00\x02fake-opus-audio-payload");
+
+        const receipt = await driver.sendMessage("5511999999999", {
+          to: "5511999999999",
+          type: "sticker",
+          media: {
+            mimeType: "image/webp",
+            data: webpBuffer.toString("base64"),
+          },
+          stickerAudio: {
+            mimeType: "audio/ogg; codecs=opus",
+            data: oggBuffer.toString("base64"),
+            seconds: 3,
+          },
+        });
+
+        expect(receipt.status).toBe("SENT");
+        expect(receipt.id).toBeTruthy();
+        expect(uploadedTypes.sort()).toEqual(["audio", "sticker"]);
+        expect(waUploadToServerMock).toHaveBeenCalledTimes(2);
+        expect(relayMessageMock).toHaveBeenCalledTimes(1);
+
+        const [relayedJid, relayedMsg, relayOpts] = relayMessageMock.mock.calls[0] as [
+          string,
+          MessageWithAudioSticker,
+          { messageId: string },
+        ];
+        expect(relayedJid).toBe("5511999999999@s.whatsapp.net");
+        expect(relayOpts.messageId).toBe(receipt.id);
+        expect(relayedMsg.stickerMessage?.url).toBe(
+          "https://mmg.whatsapp.net/v/t62.15575-24/sticker.enc",
+        );
+        expect(relayedMsg.stickerMessage?.isAnimated).toBe(true);
+        expect(relayedMsg.stickerMessage?.audioMessage?.url).toBe(
+          "https://mmg.whatsapp.net/v/t62.7117-24/audio.enc",
+        );
+        expect(relayedMsg.stickerMessage?.audioMessage?.mimetype).toBe("audio/ogg; codecs=opus");
+        expect(relayedMsg.stickerMessage?.audioMessage?.ptt).toBe(false);
+        expect(relayedMsg.stickerMessage?.audioMessage?.seconds).toBe(3);
+
+        expect(capturedPatchHook).toBeDefined();
+        const patchedForWire = await capturedPatchHook?.(relayedMsg);
+        const wireBytes = proto.Message.encode(patchedForWire as proto.IMessage).finish();
+        const wireDecoded = proto.Message.decode(wireBytes) as MessageWithAudioSticker;
+        expect(wireDecoded.audioStickerMessage?.message?.stickerMessage?.audioMessage?.url).toBe(
+          "https://mmg.whatsapp.net/v/t62.7117-24/audio.enc",
+        );
+      } finally {
+        await driver.disconnect();
+        rmSync(tempParent, { recursive: true, force: true });
+      }
+    });
+
+    it("unwraps inbound audioStickerMessage when mapping to InboundMessage", () => {
+      ensureAudioStickerProtoSupport();
+      const inbound = mapBaileysMessageToInbound({
+        key: {
+          id: "inbound-audio-sticker-1",
+          remoteJid: "5511999999999@s.whatsapp.net",
+          fromMe: false,
+        },
+        messageTimestamp: 1700000100,
+        message: {
+          audioStickerMessage: {
+            message: {
+              stickerMessage: {
+                url: "https://mmg.whatsapp.net/v/sticker.enc",
+                mimetype: "image/webp",
+                isAnimated: true,
+                fileSha256: new Uint8Array([9, 8, 7]),
+                audioMessage: {
+                  url: "https://mmg.whatsapp.net/v/audio.enc",
+                  mimetype: "audio/ogg; codecs=opus",
+                  seconds: 2,
+                },
+              },
+            },
+          },
+        } as unknown as proto.IMessage,
+      });
+
+      expect(inbound).not.toBeNull();
+      expect(inbound?.type).toBe("sticker");
+      expect(inbound?.media?.mimeType).toBe("image/webp");
+      expect(inbound?.media?.digest).toBe("090807");
     });
   });
 });
