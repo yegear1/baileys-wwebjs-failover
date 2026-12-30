@@ -6,6 +6,7 @@ import type {
 } from "../contracts/driver.js";
 import type { InboundMessage, MessageReceipt, OutboundMessage } from "../contracts/messages.js";
 import { logger } from "../index.js";
+import { isNonRetryableRecipientError } from "../utils/errors.js";
 import { checkHostConnectivity } from "../utils/host-connectivity.js";
 import { CircuitBreaker, type CircuitBreakerOptions } from "./circuit-breaker.js";
 import { type IFencingLock, InMemoryFencingLock } from "./fencing.js";
@@ -236,6 +237,15 @@ export class FailoverOrchestrator {
     } catch (error) {
       this.lastEngineLatencySeconds[currentDriver.name] = (Date.now() - startTime) / 1000;
       this.lastError = error instanceof Error ? error.message : String(error);
+      // INVARIANT: Recipient-scoped 4xx errors (e.g. XMPP 400 bad-request, 403 forbidden,
+      // 404 item-not-found) do not reflect primary driver health and must never trip failover.
+      if (isNonRetryableRecipientError(error)) {
+        logger.warn(
+          { error, to },
+          "Ignoring recipient-scoped 4xx error for circuit breaker accounting",
+        );
+        throw error;
+      }
       const tripped = this.circuitBreaker.recordFailure(error);
       if (tripped && this.state === "PRIMARY_ACTIVE") {
         if (this.isStandbyDisabled()) {
@@ -245,7 +255,7 @@ export class FailoverOrchestrator {
           );
         } else {
           logger.warn({ error }, "Circuit breaker tripped on send failure; initiating failover");
-          void this.triggerFailover("Consecutive send failures exceeded threshold");
+          this.launchFailover("Consecutive send failures exceeded threshold");
         }
       }
       throw error;
@@ -464,7 +474,7 @@ export class FailoverOrchestrator {
     if (this.consecutiveProbeSuccesses < this.probeSuccessThreshold) return;
     this.consecutiveProbeSuccesses = 0;
     logger.info("Silent probe confirmed primary stability; initiating recovery swap");
-    void this.triggerFailback("Silent probe verified primary stability");
+    this.launchFailback("Silent probe verified primary stability");
   }
 
   /**
@@ -656,14 +666,14 @@ export class FailoverOrchestrator {
             { status },
             "Primary companion device logged out (UNPAIRED); triggering immediate failover",
           );
-          void this.triggerFailover("Primary companion device logged out / unpaired");
+          this.launchFailover("Primary companion device logged out / unpaired");
         } else if (status.state === "ERROR" || status.state === "DISCONNECTED") {
           const tripped = this.circuitBreaker.recordFailure(
             status.error ?? "Primary socket dropped",
           );
           if (tripped) {
             logger.warn({ status }, "Circuit breaker tripped due to primary driver status change");
-            void this.triggerFailover("Primary socket degraded/disconnected");
+            this.launchFailover("Primary socket degraded/disconnected");
           }
         }
       }
@@ -695,7 +705,7 @@ export class FailoverOrchestrator {
 
           if (this.primary.getStatus().connected) {
             logger.info("Primary driver is connected; triggering immediate failback recovery");
-            void this.triggerFailback("Standby crashed and primary is healthy");
+            this.launchFailback("Standby crashed and primary is healthy");
           } else {
             void this.executeSilentProbe();
           }
@@ -712,6 +722,20 @@ export class FailoverOrchestrator {
         logger.error({ err }, "Error in inbound message listener");
       }
     }
+  }
+
+  private launchFailover(reason: string): void {
+    // INVARIANT: Catch rejections from fire-and-forget failover invocations so standby
+    // cold-start failures (e.g. Chromium crash) never escape as unhandled promise rejections.
+    this.triggerFailover(reason).catch((error: unknown) => {
+      logger.error({ error, reason }, "Background failover transition failed");
+    });
+  }
+
+  private launchFailback(reason: string): void {
+    this.triggerFailback(reason).catch((error: unknown) => {
+      logger.error({ error, reason }, "Background failback transition failed");
+    });
   }
 
   private async disconnectPrimarySafely(): Promise<void> {

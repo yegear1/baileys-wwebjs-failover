@@ -15,11 +15,14 @@ import {
   BoundedRetryCounterCache,
   ensureAudioStickerProtoSupport,
   ensureSecureAuthDirectory,
+  getBrazilianJidCandidate,
   type InboundMessage,
+  installLibsignalLogFilter,
   type MessageWithAudioSticker,
   mapBaileysMessageToInbound,
   mapOutboundToBaileysContent,
   purgeAuthDirectory,
+  restoreLibsignalLogFilter,
   type StickerMessageWithAudio,
   wrapAudioStickerForSending,
 } from "../src/index.js";
@@ -31,7 +34,10 @@ class MockSocketEventEmitter extends EventEmitter {
   public createBufferedFunction = vi.fn();
 }
 
-function createMockSocket(options?: { groupMetadataMock?: ReturnType<typeof vi.fn> }): {
+function createMockSocket(options?: {
+  groupMetadataMock?: ReturnType<typeof vi.fn>;
+  onWhatsAppMock?: ReturnType<typeof vi.fn>;
+}): {
   sock: WASocket;
   ev: MockSocketEventEmitter;
   sendMessageMock: ReturnType<typeof vi.fn>;
@@ -39,6 +45,7 @@ function createMockSocket(options?: { groupMetadataMock?: ReturnType<typeof vi.f
   uploadPreKeysMock: ReturnType<typeof vi.fn>;
   endMock: ReturnType<typeof vi.fn>;
   groupMetadataMock: ReturnType<typeof vi.fn>;
+  onWhatsAppMock: ReturnType<typeof vi.fn>;
 } {
   const ev = new MockSocketEventEmitter();
   const sendMessageMock = vi.fn().mockResolvedValue({
@@ -56,6 +63,7 @@ function createMockSocket(options?: { groupMetadataMock?: ReturnType<typeof vi.f
         { id: "5511777777777@s.whatsapp.net" },
       ],
     });
+  const onWhatsAppMock = options?.onWhatsAppMock ?? vi.fn().mockResolvedValue([]);
 
   const sock = {
     ev: ev as unknown as WASocket["ev"],
@@ -65,6 +73,7 @@ function createMockSocket(options?: { groupMetadataMock?: ReturnType<typeof vi.f
     uploadPreKeysToServerIfRequired: uploadPreKeysMock,
     uploadPreKeys: uploadPreKeysMock,
     groupMetadata: groupMetadataMock,
+    onWhatsApp: onWhatsAppMock,
     end: endMock,
   } as unknown as WASocket;
 
@@ -76,6 +85,7 @@ function createMockSocket(options?: { groupMetadataMock?: ReturnType<typeof vi.f
     uploadPreKeysMock,
     endMock,
     groupMetadataMock,
+    onWhatsAppMock,
   };
 }
 
@@ -1443,6 +1453,494 @@ describe("BaileysDriver", () => {
         await new Promise((resolve) => setTimeout(resolve, 10));
 
         expect(keysSetMock).not.toHaveBeenCalled();
+      } finally {
+        await driver.disconnect();
+        rmSync(tempParent, { recursive: true, force: true });
+      }
+    });
+
+    it("does not evict 1:1 session on group SenderKeyMessage Invalid signature! with explicit companion device", async () => {
+      const tempParent = mkdtempSync(join(tmpdir(), "auth-test-"));
+      const authDir = join(tempParent, "baileys-test");
+      const { sock, ev } = createMockSocket();
+
+      const keysSetMock = vi.fn().mockResolvedValue(undefined);
+      const mockAuthState = {
+        creds: {},
+        keys: {
+          get: vi.fn().mockResolvedValue({}),
+          set: keysSetMock,
+        },
+      } as unknown as AuthenticationState;
+
+      const driver = new BaileysDriver({
+        authDir,
+        authStateLoader: vi.fn().mockResolvedValue({
+          state: mockAuthState,
+          saveCreds: vi.fn(),
+        }),
+        socketFactory: vi.fn().mockReturnValue(sock) as unknown as (
+          config: UserFacingSocketConfig,
+        ) => WASocket,
+      });
+
+      try {
+        await driver.connect();
+
+        ev.emit("messages.upsert", {
+          messages: [
+            {
+              key: {
+                id: "grp-sig-fail-70",
+                remoteJid: "120363000000000000@g.us",
+                participant: "123456789:70@lid",
+                fromMe: false,
+              },
+              messageTimestamp: 1700000000,
+              messageStubType: proto.WebMessageInfo.StubType.CIPHERTEXT,
+              messageStubParameters: ["Invalid signature!"],
+            },
+          ],
+          type: "notify",
+        });
+
+        await new Promise((resolve) => setTimeout(resolve, 10));
+
+        expect(keysSetMock).toHaveBeenCalledTimes(1);
+        expect(keysSetMock).toHaveBeenCalledWith({
+          "sender-key": {
+            "120363000000000000@g.us::123456789::70": null,
+          },
+        });
+      } finally {
+        await driver.disconnect();
+        rmSync(tempParent, { recursive: true, force: true });
+      }
+    });
+
+    it("does not evict 1:1 session.0 on group Invalid signature! when stub omits :device", async () => {
+      const tempParent = mkdtempSync(join(tmpdir(), "auth-test-"));
+      const authDir = join(tempParent, "baileys-test");
+      const { sock, ev } = createMockSocket();
+
+      const keysSetMock = vi.fn().mockResolvedValue(undefined);
+      const mockAuthState = {
+        creds: {},
+        keys: {
+          get: vi.fn().mockResolvedValue({}),
+          set: keysSetMock,
+        },
+      } as unknown as AuthenticationState;
+
+      const driver = new BaileysDriver({
+        authDir,
+        authStateLoader: vi.fn().mockResolvedValue({
+          state: mockAuthState,
+          saveCreds: vi.fn(),
+        }),
+        socketFactory: vi.fn().mockReturnValue(sock) as unknown as (
+          config: UserFacingSocketConfig,
+        ) => WASocket,
+      });
+
+      try {
+        await driver.connect();
+
+        ev.emit("messages.upsert", {
+          messages: [
+            {
+              key: {
+                id: "grp-sig-fail-nodev",
+                remoteJid: "120363000000000000@g.us",
+                participant: "123456789@lid",
+                fromMe: false,
+              },
+              messageTimestamp: 1700000000,
+              messageStubType: proto.WebMessageInfo.StubType.CIPHERTEXT,
+              messageStubParameters: ["Invalid signature!"],
+            },
+          ],
+          type: "notify",
+        });
+
+        await new Promise((resolve) => setTimeout(resolve, 10));
+
+        expect(keysSetMock).toHaveBeenCalledTimes(1);
+        expect(keysSetMock).toHaveBeenCalledWith({
+          "sender-key": {
+            "120363000000000000@g.us::123456789::0": null,
+          },
+        });
+      } finally {
+        await driver.disconnect();
+        rmSync(tempParent, { recursive: true, force: true });
+      }
+    });
+
+    it("preserves real companion device captured pre-cleanMessage when decrypt log reports :70", async () => {
+      const tempParent = mkdtempSync(join(tmpdir(), "auth-test-"));
+      const authDir = join(tempParent, "baileys-test");
+      const { sock, ev } = createMockSocket();
+
+      const keysSetMock = vi.fn().mockResolvedValue(undefined);
+      const mockAuthState = {
+        creds: {},
+        keys: {
+          get: vi.fn().mockResolvedValue({}),
+          set: keysSetMock,
+        },
+      } as unknown as AuthenticationState;
+
+      let capturedLogger: UserFacingSocketConfig["logger"] | undefined;
+      const driver = new BaileysDriver({
+        authDir,
+        authStateLoader: vi.fn().mockResolvedValue({
+          state: mockAuthState,
+          saveCreds: vi.fn(),
+        }),
+        socketFactory: vi.fn().mockImplementation((cfg: UserFacingSocketConfig) => {
+          capturedLogger = cfg.logger;
+          return sock;
+        }) as unknown as (config: UserFacingSocketConfig) => WASocket,
+      });
+
+      try {
+        await driver.connect();
+
+        // Simulate Baileys decode-wa-message.js logging raw key.participant BEFORE cleanMessage strips :70
+        capturedLogger?.error(
+          {
+            key: {
+              id: "grp-sig-preclean-70",
+              remoteJid: "120363000000000000@g.us",
+              participant: "9988776655:70@lid",
+            },
+            err: new Error("Invalid signature!"),
+          },
+          "failed to decrypt message",
+        );
+
+        // Emit post-cleanMessage stub where :70 has been stripped
+        ev.emit("messages.upsert", {
+          messages: [
+            {
+              key: {
+                id: "grp-sig-preclean-70",
+                remoteJid: "120363000000000000@g.us",
+                participant: "9988776655@lid",
+                fromMe: false,
+              },
+              messageTimestamp: 1700000000,
+              messageStubType: proto.WebMessageInfo.StubType.CIPHERTEXT,
+              messageStubParameters: ["Invalid signature!"],
+            },
+          ],
+          type: "notify",
+        });
+
+        await new Promise((resolve) => setTimeout(resolve, 10));
+
+        expect(keysSetMock).toHaveBeenCalledTimes(1);
+        expect(keysSetMock).toHaveBeenCalledWith({
+          "sender-key": {
+            "120363000000000000@g.us::9988776655::70": null,
+          },
+        });
+      } finally {
+        await driver.disconnect();
+        rmSync(tempParent, { recursive: true, force: true });
+      }
+    });
+
+    it("does not blindly evict session.0 for group non-SenderKey error when :device is omitted", async () => {
+      const tempParent = mkdtempSync(join(tmpdir(), "auth-test-"));
+      const authDir = join(tempParent, "baileys-test");
+      const { sock, ev } = createMockSocket();
+
+      const keysSetMock = vi.fn().mockResolvedValue(undefined);
+      const mockAuthState = {
+        creds: {},
+        keys: {
+          get: vi.fn().mockResolvedValue({}),
+          set: keysSetMock,
+        },
+      } as unknown as AuthenticationState;
+
+      const driver = new BaileysDriver({
+        authDir,
+        authStateLoader: vi.fn().mockResolvedValue({
+          state: mockAuthState,
+          saveCreds: vi.fn(),
+        }),
+        socketFactory: vi.fn().mockReturnValue(sock) as unknown as (
+          config: UserFacingSocketConfig,
+        ) => WASocket,
+      });
+
+      try {
+        await driver.connect();
+
+        ev.emit("messages.upsert", {
+          messages: [
+            {
+              key: {
+                id: "grp-nosession-nodev",
+                remoteJid: "120363000000000000@g.us",
+                participant: "123456789@lid",
+                fromMe: false,
+              },
+              messageTimestamp: 1700000000,
+              messageStubType: proto.WebMessageInfo.StubType.CIPHERTEXT,
+              messageStubParameters: ["No session record"],
+            },
+          ],
+          type: "notify",
+        });
+
+        await new Promise((resolve) => setTimeout(resolve, 10));
+
+        expect(keysSetMock).not.toHaveBeenCalled();
+      } finally {
+        await driver.disconnect();
+        rmSync(tempParent, { recursive: true, force: true });
+      }
+    });
+
+    it("scopes cooldown so group sender-key heal does not suppress subsequent 1:1 session heal", async () => {
+      const tempParent = mkdtempSync(join(tmpdir(), "auth-test-"));
+      const authDir = join(tempParent, "baileys-test");
+      const { sock, ev } = createMockSocket();
+
+      const keysSetMock = vi.fn().mockResolvedValue(undefined);
+      const mockAuthState = {
+        creds: {},
+        keys: {
+          get: vi.fn().mockResolvedValue({}),
+          set: keysSetMock,
+        },
+      } as unknown as AuthenticationState;
+
+      const driver = new BaileysDriver({
+        authDir,
+        sessionHealCooldownMs: 5000,
+        authStateLoader: vi.fn().mockResolvedValue({
+          state: mockAuthState,
+          saveCreds: vi.fn(),
+        }),
+        socketFactory: vi.fn().mockReturnValue(sock) as unknown as (
+          config: UserFacingSocketConfig,
+        ) => WASocket,
+      });
+
+      try {
+        await driver.connect();
+
+        // First: group SenderKeyMessage error
+        ev.emit("messages.upsert", {
+          messages: [
+            {
+              key: {
+                id: "grp-sig-1",
+                remoteJid: "120363000000000000@g.us",
+                participant: "558688283077@s.whatsapp.net",
+                fromMe: false,
+              },
+              messageTimestamp: 1700000000,
+              messageStubType: proto.WebMessageInfo.StubType.CIPHERTEXT,
+              messageStubParameters: ["Invalid signature!"],
+            },
+            {
+              key: {
+                id: "dm-badmac-1",
+                remoteJid: "558688283077@s.whatsapp.net",
+                fromMe: false,
+              },
+              messageTimestamp: 1700000001,
+              messageStubType: proto.WebMessageInfo.StubType.CIPHERTEXT,
+              messageStubParameters: ["Bad MAC"],
+            },
+          ],
+          type: "notify",
+        });
+
+        await new Promise((resolve) => setTimeout(resolve, 10));
+
+        expect(keysSetMock).toHaveBeenNthCalledWith(1, {
+          "sender-key": {
+            "120363000000000000@g.us::558688283077::0": null,
+          },
+        });
+        expect(keysSetMock).toHaveBeenNthCalledWith(2, {
+          session: {
+            "558688283077.0": null,
+          },
+        });
+      } finally {
+        await driver.disconnect();
+        rmSync(tempParent, { recursive: true, force: true });
+      }
+    });
+
+    it("filters noisy libsignal plaintext session logs while preserving normal console output", () => {
+      restoreLibsignalLogFilter();
+      const infoSpy = vi.spyOn(console, "info").mockImplementation(() => {});
+      const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+      try {
+        expect(installLibsignalLogFilter()).toBe(true);
+        expect(installLibsignalLogFilter()).toBe(false);
+
+        console.info("Closing session:", { currentRatchet: {} });
+        console.info("Opening session:", { indexInfo: {} });
+        console.warn("Closing stale open session for new outgoing prekey bundle");
+        console.info("Application info message");
+        console.warn("Application warning message");
+
+        expect(infoSpy).toHaveBeenCalledTimes(1);
+        expect(infoSpy).toHaveBeenCalledWith("Application info message");
+        expect(warnSpy).toHaveBeenCalledTimes(1);
+        expect(warnSpy).toHaveBeenCalledWith("Application warning message");
+      } finally {
+        restoreLibsignalLogFilter();
+        infoSpy.mockRestore();
+        warnSpy.mockRestore();
+      }
+    });
+  });
+
+  describe("Recipient JID/LID Resolution on bad-request", () => {
+    it("generates alternate Brazilian mobile JID candidates with and without the 9th digit", () => {
+      expect(getBrazilianJidCandidate("5586995416560@s.whatsapp.net")).toBe(
+        "558695416560@s.whatsapp.net",
+      );
+      expect(getBrazilianJidCandidate("558688283077@s.whatsapp.net")).toBe(
+        "5586988283077@s.whatsapp.net",
+      );
+      expect(getBrazilianJidCandidate("120363000000000000@g.us")).toBeUndefined();
+      expect(getBrazilianJidCandidate("123456789@lid")).toBeUndefined();
+    });
+
+    it("resolves alternate BR 8-digit JID via onWhatsApp on bad-request, retries once, and caches it", async () => {
+      const tempParent = mkdtempSync(join(tmpdir(), "auth-jid-res-"));
+      const authDir = join(tempParent, "baileys-test");
+      const onWhatsAppMock = vi.fn().mockResolvedValue([
+        {
+          jid: "558695416560@s.whatsapp.net",
+          exists: true,
+          lid: "111222333@lid",
+        },
+      ]);
+      const { sock, ev, sendMessageMock } = createMockSocket({ onWhatsAppMock });
+
+      const boomBadRequest = Object.assign(new Error("bad-request"), {
+        data: 400,
+        output: { statusCode: 500 },
+      });
+
+      sendMessageMock
+        .mockRejectedValueOnce(boomBadRequest)
+        .mockResolvedValueOnce({ key: { id: "sent-resolved-1" } })
+        .mockResolvedValueOnce({ key: { id: "sent-cached-2" } });
+
+      const driver = new BaileysDriver({
+        authDir,
+        authStateLoader: vi.fn().mockResolvedValue({
+          state: {} as AuthenticationState,
+          saveCreds: vi.fn(),
+        }),
+        socketFactory: vi.fn().mockReturnValue(sock) as unknown as (
+          config: UserFacingSocketConfig,
+        ) => WASocket,
+      });
+
+      try {
+        await driver.connect();
+        ev.emit("connection.update", { connection: "open" });
+
+        const receipt1 = await driver.sendMessage("5586995416560", {
+          to: "5586995416560",
+          type: "text",
+          text: "First attempt",
+        });
+
+        expect(receipt1.id).toBe("sent-resolved-1");
+        expect(onWhatsAppMock).toHaveBeenCalledWith(
+          "5586995416560@s.whatsapp.net",
+          "558695416560@s.whatsapp.net",
+        );
+        expect(sendMessageMock).toHaveBeenNthCalledWith(1, "5586995416560@s.whatsapp.net", {
+          text: "First attempt",
+        });
+        expect(sendMessageMock).toHaveBeenNthCalledWith(2, "558695416560@s.whatsapp.net", {
+          text: "First attempt",
+        });
+
+        // Second send uses cached resolved JID immediately without hitting bad-request or onWhatsApp
+        const receipt2 = await driver.sendMessage("5586995416560", {
+          to: "5586995416560",
+          type: "text",
+          text: "Second attempt",
+        });
+        expect(receipt2.id).toBe("sent-cached-2");
+        expect(onWhatsAppMock).toHaveBeenCalledTimes(1);
+        expect(sendMessageMock).toHaveBeenNthCalledWith(3, "558695416560@s.whatsapp.net", {
+          text: "Second attempt",
+        });
+      } finally {
+        await driver.disconnect();
+        rmSync(tempParent, { recursive: true, force: true });
+      }
+    });
+
+    it("falls back to LID returned by onWhatsApp when matching @s.whatsapp.net fails with bad-request", async () => {
+      const tempParent = mkdtempSync(join(tmpdir(), "auth-lid-res-"));
+      const authDir = join(tempParent, "baileys-test");
+      const onWhatsAppMock = vi.fn().mockResolvedValue([
+        {
+          jid: "558688283077@s.whatsapp.net",
+          exists: true,
+          lid: "444555666@lid",
+        },
+      ]);
+      const { sock, ev, sendMessageMock } = createMockSocket({ onWhatsAppMock });
+
+      const boomBadRequest = Object.assign(new Error("bad-request"), {
+        data: 400,
+        output: { statusCode: 500 },
+      });
+
+      sendMessageMock
+        .mockRejectedValueOnce(boomBadRequest)
+        .mockResolvedValueOnce({ key: { id: "sent-lid-1" } });
+
+      const driver = new BaileysDriver({
+        authDir,
+        authStateLoader: vi.fn().mockResolvedValue({
+          state: {} as AuthenticationState,
+          saveCreds: vi.fn(),
+        }),
+        socketFactory: vi.fn().mockReturnValue(sock) as unknown as (
+          config: UserFacingSocketConfig,
+        ) => WASocket,
+      });
+
+      try {
+        await driver.connect();
+        ev.emit("connection.update", { connection: "open" });
+
+        const receipt = await driver.sendMessage("558688283077@c.us", {
+          to: "558688283077@c.us",
+          type: "text",
+          text: "Hello via LID",
+        });
+
+        expect(receipt.id).toBe("sent-lid-1");
+        expect(sendMessageMock).toHaveBeenNthCalledWith(1, "558688283077@s.whatsapp.net", {
+          text: "Hello via LID",
+        });
+        expect(sendMessageMock).toHaveBeenNthCalledWith(2, "444555666@lid", {
+          text: "Hello via LID",
+        });
       } finally {
         await driver.disconnect();
         rmSync(tempParent, { recursive: true, force: true });

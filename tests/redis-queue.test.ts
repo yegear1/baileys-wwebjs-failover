@@ -993,6 +993,82 @@ describe("RedisOutboundWorker & Failover Backpressure", () => {
     await worker.stop();
     await orchestrator.shutdown();
   });
+
+  it("fails fast directly to DLQ without retrying on non-retryable bad-request or forbidden errors", async () => {
+    const primaryDriver = new MockWhatsAppDriver("baileys");
+    const standbyDriver = new MockWhatsAppDriver("wwebjs");
+    const boomBadRequest = Object.assign(new Error("bad-request"), {
+      data: 400,
+      output: { statusCode: 500 },
+    });
+    const boomForbidden = Object.assign(new Error("forbidden"), {
+      data: 403,
+      output: { statusCode: 500 },
+    });
+
+    primaryDriver.sendMessage = vi
+      .fn()
+      .mockRejectedValueOnce(boomBadRequest)
+      .mockRejectedValueOnce(boomForbidden);
+
+    const orchestrator = new FailoverOrchestrator({
+      primaryDriver,
+      standbyDriver,
+      disableBackgroundProbeTimer: true,
+      circuitBreakerOptions: { failureThreshold: 1 },
+    });
+    await orchestrator.start();
+
+    const client = new MockRedisClient();
+    const worker = new RedisOutboundWorker({
+      client,
+      orchestrator,
+      outboundQueueKey: "whatsapp:send:priority",
+      dlqQueueKey: "whatsapp:send:dlq",
+      maxSendRetries: 3,
+      blpopTimeoutSeconds: 0.05,
+    });
+
+    worker.start();
+
+    await client.lPush(
+      "whatsapp:send:priority",
+      JSON.stringify({
+        phone_number: "5586995416560@s.whatsapp.net",
+        content: "Bad request target",
+      }),
+    );
+    await client.lPush(
+      "whatsapp:send:priority",
+      JSON.stringify({
+        phone_number: "558688283077@s.whatsapp.net",
+        content: "Forbidden target",
+      }),
+    );
+
+    await vi.waitFor(
+      () => {
+        expect(worker.getMetrics().dlqCount).toBe(2);
+      },
+      { timeout: 1500, interval: 20 },
+    );
+
+    expect(worker.getMetrics().requeuedCount).toBe(0);
+    expect(primaryDriver.sendMessage).toHaveBeenCalledTimes(2);
+    expect(orchestrator.getState()).toBe("PRIMARY_ACTIVE");
+    expect(orchestrator.getSnapshot().failureCount).toBe(0);
+
+    const dlqList = client.listStore.get("whatsapp:send:dlq") ?? [];
+    expect(dlqList).toHaveLength(2);
+    const parsedDlq = dlqList.map((entry) => JSON.parse(String(entry)));
+    expect(parsedDlq[0].retryCount).toBe(0);
+    expect(parsedDlq[0].dlqReason).toContain("Non-retryable recipient error");
+    expect(parsedDlq[1].retryCount).toBe(0);
+    expect(parsedDlq[1].dlqReason).toContain("Non-retryable recipient error");
+
+    await worker.stop();
+    await orchestrator.shutdown();
+  });
 });
 
 describe("RedisQueueManager", () => {

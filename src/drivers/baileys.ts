@@ -19,6 +19,7 @@ import type { Logger } from "pino";
 import type { EngineStatus, IWhatsAppDriver, PresenceState } from "../contracts/driver.js";
 import type { InboundMessage, MessageReceipt, OutboundMessage } from "../contracts/messages.js";
 import { logger as defaultLogger } from "../index.js";
+import { isNonRetryableRecipientError } from "../utils/errors.js";
 import { ensureSecureAuthDirectory, purgeAuthDirectory } from "./auth-utils.js";
 import {
   ensureAudioStickerProtoSupport,
@@ -30,10 +31,48 @@ import {
   mapOutboundToBaileysContent,
   unwrapBaileysMessageContent,
 } from "./baileys-mapper.js";
+import { installLibsignalLogFilter } from "./libsignal-log-filter.js";
 
 const STICKER_DIAGNOSTIC_KEY_PATTERN = /sticker|futureproof|associatedchild/i;
 const OMITTED_DIAGNOSTIC_BINARY_KEYS = new Set(["jpegThumbnail", "pngThumbnail"]);
 const MAX_DIAGNOSTIC_LOG_DEPTH = 5;
+const MAX_DECRYPT_DEVICE_CACHE_ENTRIES = 500;
+const RESOLVED_JID_CACHE_TTL_MS = 3600 * 1000;
+const MAX_RESOLVED_JID_CACHE_ENTRIES = 2000;
+
+// INVARIANT: Errors thrown by Baileys GroupCipher / SenderKeyMessage reflect group sender-key
+// desynchronization only; evicting the direct 1:1 Signal session for these destroys healthy
+// 1:1 ratchets and forces an extra 5s retry cycle ("No session record").
+const GROUP_SENDER_KEY_ERROR_PATTERN =
+  /invalid signature|no senderkeyrecord|no session found to decrypt message|no sender message key|received message with old counter|over 2000 messages into the future|invalidmessageexception|sender[-_ ]?key/i;
+
+function isGroupSenderKeyError(reason: string): boolean {
+  return GROUP_SENDER_KEY_ERROR_PATTERN.test(reason);
+}
+
+/**
+ * Generates the alternate Brazilian mobile JID variant (with or without the 9th digit)
+ * for WhatsApp USync resolution via onWhatsApp().
+ */
+export function getBrazilianJidCandidate(jid: string): string | undefined {
+  const decoded = jidDecode(jid);
+  if (!decoded?.user || decoded.server !== "s.whatsapp.net") {
+    return undefined;
+  }
+  const digits = decoded.user;
+  if (!digits.startsWith("55")) {
+    return undefined;
+  }
+  // 55 + 2-digit DDD + 9 + 8 digits => try legacy 8-digit form
+  if (digits.length === 13 && digits[4] === "9") {
+    return `${digits.slice(0, 4)}${digits.slice(5)}@s.whatsapp.net`;
+  }
+  // 55 + 2-digit DDD + [6-9] + 7 digits => try 9-digit form
+  if (digits.length === 12 && /^[6-9]$/.test(digits[4] ?? "")) {
+    return `${digits.slice(0, 4)}9${digits.slice(4)}@s.whatsapp.net`;
+  }
+  return undefined;
+}
 
 function sanitizeProtoForLog(value: unknown, depth = 0): unknown {
   if (value === null || value === undefined) {
@@ -265,6 +304,11 @@ export interface BaileysDriverOptions {
    * Set to 0 to disable. Default: 2,000 ms.
    */
   readonly eventBufferFlushIntervalMs?: number;
+  /**
+   * Whether to suppress noisy non-JSON plaintext session logs emitted by libsignal directly
+   * to console.info / console.warn. Default: true (set LOG_LIBSIGNAL=true to disable).
+   */
+  readonly suppressLibsignalLogs?: boolean;
 }
 
 function parseWaWebVersion(raw?: string): WAVersion | undefined {
@@ -324,7 +368,10 @@ export class BaileysDriver implements IWhatsAppDriver {
   private readonly retryCounterCache: CacheStore;
   private readonly autoHealSignalSessions: boolean;
   private readonly sessionHealCooldownMs: number;
+  private readonly suppressLibsignalLogs: boolean;
   private readonly recentSessionHeals = new Map<string, number>();
+  private readonly decryptFailureDeviceCache = new Map<string, number>();
+  private readonly resolvedJidCache = new Map<string, { jid: string; expiresAt: number }>();
   private readonly messageStore = new Map<string, { message: proto.IMessage; remoteJid: string }>();
   private readonly groupMetadataCacheTtlMs: number;
   private readonly groupMetadataTimeoutMs: number;
@@ -380,6 +427,8 @@ export class BaileysDriver implements IWhatsAppDriver {
     this.maxStoredMessages = options.maxStoredMessages ?? 1000;
     this.autoHealSignalSessions = options.autoHealSignalSessions ?? true;
     this.sessionHealCooldownMs = options.sessionHealCooldownMs ?? 5000;
+    this.suppressLibsignalLogs =
+      options.suppressLibsignalLogs ?? process.env.LOG_LIBSIGNAL !== "true";
     this.retryCounterCache =
       options.retryCounterCache ??
       new BoundedRetryCounterCache({ maxRetries: this.maxMsgRetryCount });
@@ -477,6 +526,10 @@ export class BaileysDriver implements IWhatsAppDriver {
 
     const resolvedVersion = await this.resolveWaWebVersion();
 
+    if (this.suppressLibsignalLogs) {
+      installLibsignalLogFilter();
+    }
+
     const sock = this.socketFactory({
       auth: state,
       printQRInTerminal: false,
@@ -484,7 +537,7 @@ export class BaileysDriver implements IWhatsAppDriver {
       shouldSyncHistoryMessage: () => false,
       patchMessageBeforeSending: (message) => wrapAudioStickerForSending(message),
       ...(resolvedVersion ? { version: resolvedVersion } : {}),
-      logger: this.logger.child({ engine: "baileys" }) as unknown as NonNullable<
+      logger: this.createBaileysSocketLogger() as unknown as NonNullable<
         UserFacingSocketConfig["logger"]
       >,
       getMessage: async (key) => this.getMessage(key),
@@ -514,6 +567,8 @@ export class BaileysDriver implements IWhatsAppDriver {
     this.reconnectAttempt = 0;
     this.authState = null;
     this.recentSessionHeals.clear();
+    this.decryptFailureDeviceCache.clear();
+    this.resolvedJidCache.clear();
     this.clearGroupMetadataCache();
 
     if (this.socket) {
@@ -565,12 +620,12 @@ export class BaileysDriver implements IWhatsAppDriver {
       }
 
       const baileysContent = mapOutboundToBaileysContent(content);
-      const sendPromise = this.socket.sendMessage(targetJid, baileysContent);
-      const sent = await Promise.race([sendPromise, timeoutPromise]);
+      const sendPromise = this.sendStandardMessageWithJidResolution(targetJid, baileysContent);
+      const { sent, resolvedJid } = await Promise.race([sendPromise, timeoutPromise]);
       const messageId = sent?.key?.id ?? randomUUID();
 
       if (sent?.message) {
-        this.storeMessage(messageId, targetJid, sent.message);
+        this.storeMessage(messageId, resolvedJid, sent.message);
       }
 
       return {
@@ -1142,6 +1197,7 @@ export class BaileysDriver implements IWhatsAppDriver {
     remoteJid?: string,
     reason = "Decryption failure",
     msgId?: string,
+    preCleanDevice?: number,
   ): Promise<boolean> {
     if (!this.authState) {
       this.logger.debug({ targetJid }, "Cannot heal Signal session: authState not loaded");
@@ -1154,18 +1210,39 @@ export class BaileysDriver implements IWhatsAppDriver {
       return false;
     }
 
-    const sessionId = `${decoded.user}.${decoded.device || 0}`;
+    const isGroup = Boolean(remoteJid?.endsWith("@g.us") || (remoteJid && remoteJid !== targetJid));
+    const isSenderKeyErr = isGroup && isGroupSenderKeyError(reason);
+    const resolvedDevice = decoded.device ?? preCleanDevice;
+    const deviceKnown = resolvedDevice !== undefined;
+
+    // INVARIANT: Never evict the direct 1:1 Signal session for group SenderKeyMessage errors
+    // (e.g. "Invalid signature!"). Also avoid blindly wiping `.0` when a group CIPHERTEXT stub
+    // omits `:device` and the pre-clean stanza participant was not captured.
+    const shouldEvictSession = !isGroup || (!isSenderKeyErr && deviceKnown);
+    const shouldEvictSenderKey = Boolean(isGroup && remoteJid && (isSenderKeyErr || deviceKnown));
+    const effectiveDevice = resolvedDevice ?? 0;
+
+    const sessionId = `${decoded.user}.${effectiveDevice}`;
+    const senderKeyId =
+      isGroup && remoteJid ? `${remoteJid}::${decoded.user}::${effectiveDevice}` : undefined;
+    const cooldownKey =
+      isGroup && isSenderKeyErr && senderKeyId
+        ? `sender-key:${senderKeyId}`
+        : shouldEvictSession
+          ? `session:${sessionId}`
+          : `group-unknown:${remoteJid ?? targetJid}::${decoded.user}`;
+
     const now = Date.now();
-    const lastHeal = this.recentSessionHeals.get(sessionId) ?? 0;
+    const lastHeal = this.recentSessionHeals.get(cooldownKey) ?? 0;
     if (now - lastHeal < this.sessionHealCooldownMs) {
       this.logger.debug(
-        { sessionId, targetJid, reason },
+        { cooldownKey, sessionId, targetJid, reason },
         "Skipping duplicate Signal session heal within cooldown window",
       );
       return false;
     }
 
-    this.recentSessionHeals.set(sessionId, now);
+    this.recentSessionHeals.set(cooldownKey, now);
     if (this.recentSessionHeals.size > 1000) {
       for (const [key, ts] of this.recentSessionHeals.entries()) {
         if (now - ts > this.sessionHealCooldownMs) {
@@ -1174,17 +1251,15 @@ export class BaileysDriver implements IWhatsAppDriver {
       }
     }
 
-    // Invalidate stale Signal direct session ratchet keys
-    try {
-      await this.authState.keys.set({ session: { [sessionId]: null } });
-    } catch (err) {
-      this.logger.error({ err, sessionId }, "Failed to evict stale Signal session key");
+    if (shouldEvictSession) {
+      try {
+        await this.authState.keys.set({ session: { [sessionId]: null } });
+      } catch (err) {
+        this.logger.error({ err, sessionId }, "Failed to evict stale Signal session key");
+      }
     }
 
-    // Invalidate sender key if group message
-    const isGroup = remoteJid?.endsWith("@g.us") || (remoteJid && remoteJid !== targetJid);
-    if (isGroup && remoteJid) {
-      const senderKeyId = `${remoteJid}::${decoded.user}::${decoded.device || 0}`;
+    if (shouldEvictSenderKey && senderKeyId) {
       try {
         await this.authState.keys.set({ "sender-key": { [senderKeyId]: null } });
       } catch (err) {
@@ -1227,7 +1302,11 @@ export class BaileysDriver implements IWhatsAppDriver {
       {
         remoteJid: remoteJid ?? targetJid,
         targetJid,
-        sessionId,
+        sessionId: shouldEvictSession ? sessionId : undefined,
+        senderKeyId: shouldEvictSenderKey ? senderKeyId : undefined,
+        deviceKnown,
+        evictedSession: shouldEvictSession,
+        evictedSenderKey: shouldEvictSenderKey,
         reason,
         msgId,
       },
@@ -1241,13 +1320,210 @@ export class BaileysDriver implements IWhatsAppDriver {
     const stubError = webMsg.messageStubParameters?.[0] ?? "Decryption failure";
     const remoteJid = webMsg.key.remoteJid ?? "";
     const participant = webMsg.key.participant ?? undefined;
+    const msgId = webMsg.key.id ?? undefined;
     const targetJid = participant ?? remoteJid;
 
     if (!targetJid) {
       return;
     }
 
-    await this.healSignalSession(targetJid, remoteJid, stubError, webMsg.key.id ?? undefined);
+    const preCleanDevice = msgId ? this.consumeDecryptFailureDevice(msgId) : undefined;
+    const extendedDevice = this.extractMatchingExtendedDevice(webMsg.key, targetJid);
+
+    await this.healSignalSession(
+      targetJid,
+      remoteJid,
+      stubError,
+      msgId,
+      preCleanDevice ?? extendedDevice,
+    );
+  }
+
+  private extractMatchingExtendedDevice(
+    key: proto.IMessageKey,
+    targetJid: string,
+  ): number | undefined {
+    const targetUser = jidDecode(targetJid)?.user;
+    if (!targetUser) {
+      return undefined;
+    }
+    const rawKey = key as proto.IMessageKey & {
+      participantLid?: string | null;
+      participantPn?: string | null;
+      senderLid?: string | null;
+      senderPn?: string | null;
+    };
+    for (const candidate of [
+      rawKey.participantLid,
+      rawKey.participantPn,
+      rawKey.senderLid,
+      rawKey.senderPn,
+    ]) {
+      if (typeof candidate !== "string") continue;
+      const decoded = jidDecode(candidate);
+      if (decoded?.user === targetUser && decoded.device !== undefined) {
+        return decoded.device;
+      }
+    }
+    return undefined;
+  }
+
+  private recordDecryptFailureDevice(msgId: string, participant: string): void {
+    const decoded = jidDecode(participant);
+    if (!decoded?.user) {
+      return;
+    }
+    if (this.decryptFailureDeviceCache.size >= MAX_DECRYPT_DEVICE_CACHE_ENTRIES) {
+      const oldestKey = this.decryptFailureDeviceCache.keys().next().value;
+      if (oldestKey) {
+        this.decryptFailureDeviceCache.delete(oldestKey);
+      }
+    }
+    // INVARIANT: In raw WhatsApp stanzas, primary phone omits `:0` while companions include `:N`.
+    // Recording `decoded.device ?? 0` before cleanMessage() strips `:device` distinguishes both.
+    this.decryptFailureDeviceCache.set(msgId, decoded.device ?? 0);
+  }
+
+  private consumeDecryptFailureDevice(msgId: string): number | undefined {
+    const device = this.decryptFailureDeviceCache.get(msgId);
+    if (device !== undefined) {
+      this.decryptFailureDeviceCache.delete(msgId);
+    }
+    return device;
+  }
+
+  private wrapLoggerForDecryptDeviceCapture<CustomLevels extends string = never>(
+    baseLogger: Logger<CustomLevels, boolean>,
+  ): Logger<CustomLevels, boolean> {
+    if (!baseLogger || typeof baseLogger !== "object") {
+      return baseLogger;
+    }
+
+    const capture = (obj: unknown, msg?: unknown): void => {
+      if (msg !== "failed to decrypt message" || !obj || typeof obj !== "object") {
+        return;
+      }
+      const key = (obj as { key?: { id?: unknown; participant?: unknown } }).key;
+      if (typeof key?.id === "string" && typeof key.participant === "string") {
+        this.recordDecryptFailureDevice(key.id, key.participant);
+      }
+    };
+
+    const proxy = new Proxy(baseLogger, {
+      get: (target, prop, receiver) => {
+        if (prop === "error") {
+          return (...args: unknown[]) => {
+            capture(args[0], args[1]);
+            return Reflect.apply(target.error, target, args);
+          };
+        }
+        if (prop === "child") {
+          return (
+            bindings: Parameters<typeof target.child>[0],
+            options?: Parameters<typeof target.child>[1],
+          ) => {
+            const childLogger = target.child(bindings, options);
+            return this.wrapLoggerForDecryptDeviceCapture(childLogger);
+          };
+        }
+        const value = Reflect.get(target, prop, receiver);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    return proxy;
+  }
+
+  private createBaileysSocketLogger(): Logger {
+    return this.wrapLoggerForDecryptDeviceCapture(this.logger.child({ engine: "baileys" }));
+  }
+
+  private async sendStandardMessageWithJidResolution(
+    targetJid: string,
+    content: Parameters<WASocket["sendMessage"]>[1],
+  ): Promise<{ sent: Awaited<ReturnType<WASocket["sendMessage"]>>; resolvedJid: string }> {
+    const sock = this.socket;
+    if (!sock) {
+      throw new Error("Cannot send message: Baileys driver is not connected");
+    }
+
+    try {
+      const sent = await sock.sendMessage(targetJid, content);
+      return { sent, resolvedJid: targetJid };
+    } catch (err) {
+      if (
+        !isNonRetryableRecipientError(err) ||
+        !targetJid.endsWith("@s.whatsapp.net") ||
+        typeof sock.onWhatsApp !== "function"
+      ) {
+        throw err;
+      }
+
+      const alternateJid = await this.resolveAlternateRecipientJid(sock, targetJid);
+      if (!alternateJid || alternateJid === targetJid) {
+        throw err;
+      }
+
+      this.logger.info(
+        { originalJid: targetJid, resolvedJid: alternateJid },
+        "Resolved alternate WhatsApp JID/LID after recipient 4xx error; retrying send once",
+      );
+      this.cacheResolvedJid(targetJid, alternateJid);
+      const sent = await sock.sendMessage(alternateJid, content);
+      return { sent, resolvedJid: alternateJid };
+    }
+  }
+
+  private async resolveAlternateRecipientJid(
+    sock: WASocket,
+    targetJid: string,
+  ): Promise<string | undefined> {
+    const candidates = [targetJid];
+    const brCandidate = getBrazilianJidCandidate(targetJid);
+    if (brCandidate && brCandidate !== targetJid) {
+      candidates.push(brCandidate);
+    }
+
+    try {
+      const results = await sock.onWhatsApp(...candidates);
+      if (!results || results.length === 0) {
+        return undefined;
+      }
+
+      // Prefer a different registered @s.whatsapp.net JID (e.g. BR 8-digit vs 9-digit mismatch).
+      const alternatePn = results.find(
+        (entry) => Boolean(entry.exists) && entry.jid && entry.jid !== targetJid,
+      );
+      if (alternatePn?.jid) {
+        return alternatePn.jid;
+      }
+
+      // If the exact @s.whatsapp.net JID exists but failed assertSessions with bad-request,
+      // fall back to its associated LID when WhatsApp returned one.
+      const sameEntry = results.find((entry) => Boolean(entry.exists) && entry.jid === targetJid);
+      if (sameEntry && typeof sameEntry.lid === "string" && sameEntry.lid.length > 0) {
+        return sameEntry.lid;
+      }
+    } catch (lookupErr) {
+      this.logger.warn(
+        { err: lookupErr, targetJid, candidates },
+        "onWhatsApp JID resolution failed after recipient error",
+      );
+    }
+
+    return undefined;
+  }
+
+  private cacheResolvedJid(originalJid: string, resolvedJid: string): void {
+    if (this.resolvedJidCache.size >= MAX_RESOLVED_JID_CACHE_ENTRIES) {
+      const oldestKey = this.resolvedJidCache.keys().next().value;
+      if (oldestKey) {
+        this.resolvedJidCache.delete(oldestKey);
+      }
+    }
+    this.resolvedJidCache.set(originalJid, {
+      jid: resolvedJid,
+      expiresAt: Date.now() + RESOLVED_JID_CACHE_TTL_MS,
+    });
   }
 
   private async resolveWaWebVersion(): Promise<WAVersion | undefined> {
@@ -1318,11 +1594,17 @@ export class BaileysDriver implements IWhatsAppDriver {
   }
 
   private normalizeJid(recipient: string): string {
-    if (recipient.includes("@")) {
-      return recipient;
+    const baseJid = recipient.includes("@")
+      ? recipient.replace(/@c\.us$/i, "@s.whatsapp.net")
+      : `${recipient.replace(/\D/g, "")}@s.whatsapp.net`;
+    const cached = this.resolvedJidCache.get(baseJid);
+    if (cached) {
+      if (cached.expiresAt > Date.now()) {
+        return cached.jid;
+      }
+      this.resolvedJidCache.delete(baseJid);
     }
-    const cleanNumber = recipient.replace(/\D/g, "");
-    return `${cleanNumber}@s.whatsapp.net`;
+    return baseJid;
   }
 
   private updateStatus(newStatus: EngineStatus): void {
