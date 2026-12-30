@@ -51,6 +51,7 @@ export * from "./drivers/auth-utils.js";
 export * from "./drivers/baileys.js";
 export * from "./drivers/baileys-audio-sticker.js";
 export * from "./drivers/baileys-mapper.js";
+export * from "./drivers/libsignal-log-filter.js";
 export * from "./drivers/wwebjs.js";
 export * from "./drivers/wwebjs-mapper.js";
 export * from "./fsm/circuit-breaker.js";
@@ -75,6 +76,7 @@ export * from "./queues/manager.js";
 export * from "./queues/outbound-worker.js";
 export * from "./queues/types.js";
 export * from "./utils/dedup.js";
+export * from "./utils/errors.js";
 export * from "./utils/host-connectivity.js";
 
 // Automatically invoke if executed directly via node dist/index.js

@@ -834,4 +834,121 @@ describe("FailoverOrchestrator", () => {
 
     await orchestrator.shutdown();
   });
+
+  it("does not count recipient-scoped 4xx errors toward circuit breaker or trigger failover", async () => {
+    const primary = new MockWhatsAppDriver("baileys");
+    const standby = new MockWhatsAppDriver("wwebjs", { state: "STANDBY_READY", connected: false });
+
+    const orchestrator = new FailoverOrchestrator({
+      primaryDriver: primary,
+      standbyDriver: standby,
+      circuitBreakerOptions: { failureThreshold: 3 },
+      disableBackgroundProbeTimer: true,
+    });
+
+    await orchestrator.start();
+
+    const errors = [
+      Object.assign(new Error("bad-request"), { data: 400, output: { statusCode: 500 } }),
+      Object.assign(new Error("Not found"), { output: { statusCode: 404 } }),
+      Object.assign(new Error("forbidden"), { data: 403, output: { statusCode: 500 } }),
+      new Error("bad-request"),
+    ];
+
+    for (const err of errors) {
+      vi.spyOn(primary, "sendMessage").mockRejectedValueOnce(err);
+      await expect(
+        orchestrator.sendMessage("558688283077@s.whatsapp.net", {
+          to: "558688283077@s.whatsapp.net",
+          type: "text",
+          text: "Notification",
+        }),
+      ).rejects.toThrow();
+    }
+
+    expect(orchestrator.getState()).toBe("PRIMARY_ACTIVE");
+    expect(orchestrator.getActiveEngine()).toBe("baileys");
+    expect(orchestrator.getSnapshot().failureCount).toBe(0);
+    expect(standby.connectCalls).toBe(0);
+
+    await orchestrator.shutdown();
+  });
+
+  it("catches background triggerFailover rejections when standby cold-start fails (no unhandledRejection)", async () => {
+    const primary = new MockWhatsAppDriver("baileys");
+    const standby = new MockWhatsAppDriver("wwebjs", { state: "STANDBY_READY", connected: false });
+
+    vi.spyOn(standby, "connect").mockRejectedValue(new Error("Chromium cold-start crashed"));
+
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on("unhandledRejection", onUnhandled);
+
+    const orchestrator = new FailoverOrchestrator({
+      primaryDriver: primary,
+      standbyDriver: standby,
+      circuitBreakerOptions: { failureThreshold: 1 },
+      disableBackgroundProbeTimer: true,
+    });
+
+    try {
+      await orchestrator.start();
+      primary.shouldFailSend = true;
+      primary.sendErrorMessage = "Baileys sendMessage timed out after 15000ms";
+
+      await expect(
+        orchestrator.sendMessage("558688283077@s.whatsapp.net", {
+          to: "558688283077@s.whatsapp.net",
+          type: "text",
+          text: "Trigger failing failover",
+        }),
+      ).rejects.toThrow("timed out");
+
+      // Allow microtasks/promises to settle
+      await new Promise((resolve) => setTimeout(resolve, 50));
+
+      expect(unhandled).toHaveLength(0);
+      expect(orchestrator.getSnapshot().lastError).toBe("Chromium cold-start crashed");
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+      await orchestrator.shutdown();
+    }
+  });
+
+  it("catches background triggerFailback rejections without unhandledRejection", async () => {
+    const primary = new MockWhatsAppDriver("baileys");
+    const standby = new MockWhatsAppDriver("wwebjs", { state: "STANDBY_READY", connected: false });
+
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on("unhandledRejection", onUnhandled);
+
+    const orchestrator = new FailoverOrchestrator({
+      primaryDriver: primary,
+      standbyDriver: standby,
+      circuitBreakerOptions: { probeSuccessThreshold: 1 },
+      disableBackgroundProbeTimer: true,
+    });
+
+    try {
+      await orchestrator.start();
+      await orchestrator.triggerFailover("Enter fallback");
+      expect(orchestrator.getState()).toBe("FALLBACK_ACTIVE");
+
+      vi.spyOn(standby, "disconnect").mockRejectedValueOnce(new Error("Standby destroy failed"));
+      await orchestrator.executeSilentProbe();
+
+      await new Promise((resolve) => setTimeout(resolve, 50));
+
+      expect(unhandled).toHaveLength(0);
+      expect(orchestrator.getSnapshot().lastError).toBe("Standby destroy failed");
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+      await orchestrator.shutdown();
+    }
+  });
 });

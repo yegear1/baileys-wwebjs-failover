@@ -2,6 +2,7 @@ import type { OutboundMessage, StickerAudio } from "../contracts/messages.js";
 import type { FailoverOrchestrator } from "../fsm/orchestrator.js";
 import type { FailoverState } from "../fsm/types.js";
 import { logger } from "../index.js";
+import { isNonRetryableRecipientError } from "../utils/errors.js";
 import {
   DEFAULT_BLPOP_TIMEOUT_SECONDS,
   DEFAULT_DLQ_QUEUE,
@@ -671,6 +672,30 @@ export class RedisOutboundWorker {
       } catch (err) {
         logger.error({ err }, "Failed re-queueing outbound message to Redis on shutdown");
       }
+      return;
+    }
+
+    // INVARIANT: Recipient-scoped 4xx errors (e.g. XMPP 400 bad-request, 403 forbidden,
+    // 404 item-not-found) are permanent; fail fast directly to DLQ without wasting retry slots
+    // or anti-ban jitter windows.
+    if (isNonRetryableRecipientError(dispatchErr)) {
+      await this.pushToDlq(
+        {
+          ...(typeof rawJson === "object" && rawJson !== null ? rawJson : {}),
+          retryCount: currentRetries,
+        },
+        `Non-retryable recipient error: ${errorMessage}`,
+      );
+      logger.error(
+        {
+          id: request.id,
+          to: request.to,
+          dlqQueueKey: this.dlqQueueKey,
+          retryCount: currentRetries,
+          err: dispatchErr,
+        },
+        "Outbound message failed with non-retryable recipient error; moved directly to DLQ",
+      );
       return;
     }
 
