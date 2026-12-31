@@ -1,3 +1,4 @@
+import { setTimeout as wait } from "node:timers/promises";
 import { RedisFencingLock } from "../fsm/fencing.js";
 import type { FailoverOrchestrator } from "../fsm/orchestrator.js";
 import { logger } from "../index.js";
@@ -99,6 +100,12 @@ export class RedisQueueManager {
       options.reactClient ??
       (typeof this.client.duplicate === "function" ? this.client.duplicate() : this.client);
 
+    // INVARIANT: node-redis emits socket failures independently of rejected commands.
+    // Every connection needs a listener so an ambiguous write can reach the retry path.
+    for (const client of new Set([this.client, this.blockingClient, this.reactClient])) {
+      client.on?.("error", (err) => logger.error({ err }, "Redis queue connection error"));
+    }
+
     this.fencingLock = new RedisFencingLock({
       client: this.client,
     });
@@ -166,7 +173,16 @@ export class RedisQueueManager {
 
     // Subscribe to inbound messages from the orchestrator
     this.unsubscribeInbound = this.orchestrator.onMessage(async (msg) => {
-      await this.publisher.publish(msg);
+      let result = await this.publisher.publish(msg);
+      for (const delayMs of [100, 500]) {
+        if (result.reason !== "ERROR") return;
+        await wait(delayMs);
+        result = await this.publisher.publish(msg);
+      }
+
+      if (result.reason === "ERROR") {
+        throw new Error(`Inbound publication retries exhausted for message ${msg.id}`);
+      }
     });
 
     // Start consuming outbound and react messages

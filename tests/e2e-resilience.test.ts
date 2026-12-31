@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -5,7 +6,9 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import { GatewayApplication, loadGatewayConfig } from "../src/bootstrap/index.js";
 import type { EngineName, EngineStatus, IWhatsAppDriver } from "../src/contracts/driver.js";
 import type { InboundMessage, MessageReceipt, OutboundMessage } from "../src/contracts/messages.js";
-import { calculateDedupHash } from "../src/utils/dedup.js";
+import { ATOMIC_INBOUND_PUBLISH_LUA_SCRIPT } from "../src/queues/dedup-lock.js";
+import { RedisInboundPublisher } from "../src/queues/inbound-publisher.js";
+import { calculateDedupHash, getInboundDedupCandidates } from "../src/utils/dedup.js";
 import { type RedisTestEnvironment, setupRedisTestEnvironment } from "./fixtures/redis-test-env.js";
 
 class ControllableMockDriver implements IWhatsAppDriver {
@@ -425,7 +428,7 @@ describe("E2E Smoke & Resilience Verification (Real Redis)", () => {
 
       const uniqueRunTag = `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
       const rawMsg = {
-        id: "msg_live_dedup_001",
+        id: `msg_live_dedup_${uniqueRunTag}`,
         remoteJid: "5511999998888@c.us",
         senderJid: "5511999998888@c.us",
         timestamp: Math.floor(Date.now() / 1000),
@@ -440,11 +443,19 @@ describe("E2E Smoke & Resilience Verification (Real Redis)", () => {
         dedupHash: hash,
       };
 
-      const dedupKey = `dedupe:msg:${hash}`;
+      const dedupKey = `dedupe:msg:${getInboundDedupCandidates(inboundMsg, 5).primary}`;
 
-      // First publish: Should succeed and push to inbox
-      const firstPublish = await publisher.publish(inboundMsg);
-      expect(firstPublish.published).toBe(true);
+      // Simulate losing the first reply after Redis commits, through the normal driver subscription.
+      const originalEval = redisClient.eval.bind(redisClient);
+      const evalSpy = vi
+        .spyOn(redisClient, "eval")
+        .mockImplementationOnce(async (script, options) => {
+          expect(script).toBe(ATOMIC_INBOUND_PUBLISH_LUA_SCRIPT);
+          expect(await originalEval(script, options)).toBe(1);
+          throw new Error("Simulated lost Redis reply after publication");
+        });
+      await primaryDriver.emitInboundMessage(inboundMsg);
+      expect(evalSpy).toHaveBeenCalledTimes(2);
 
       // Verify dedup lock key exists in Redis with TTL
       const dedupValue = await directClient.get(dedupKey);
@@ -454,24 +465,68 @@ describe("E2E Smoke & Resilience Verification (Real Redis)", () => {
       expect(ttl).toBeLessThanOrEqual(300);
 
       // Second publish with identical message: Should be discarded by Redis deduplicator
-      const secondPublish = await publisher.publish(inboundMsg);
+      const secondPublish = await publisher.publish({
+        ...inboundMsg,
+        id: `false_5511999998888@c.us_${inboundMsg.id}`,
+        remoteJid: "5511999998888@s.whatsapp.net",
+        timestamp: inboundMsg.timestamp + 10,
+      });
       expect(secondPublish.published).toBe(false);
       expect(secondPublish.reason).toBe("DUPLICATE");
 
-      // Verify inbox queue in Redis received exactly 1 message
+      const distinctMessage = { ...inboundMsg, id: `${inboundMsg.id}_repeat` };
+      expect((await publisher.publish(distinctMessage)).published).toBe(true);
+
       const queueLength = await directClient.lLen(inboxKey);
-      expect(queueLength).toBe(1);
+      expect(queueLength).toBe(2);
 
       const popped = await directClient.rPop(inboxKey);
       expect(popped).not.toBeNull();
       if (popped) {
         const parsed = JSON.parse(popped);
-        expect(parsed.id).toBe("msg_live_dedup_001");
+        expect(parsed.id).toBe(inboundMsg.id);
         expect(parsed.textBody).toBe(`Real Redis deduplication test message ${uniqueRunTag}`);
       }
     } finally {
       await directClient.quit?.();
       await app.stop();
+    }
+  });
+
+  it("keeps a rejected inbox write retryable in real Redis", async ({ skip }) => {
+    if (!redisEnv.isLiveRedis) skip();
+    const prefix = `e2e:inbound:${randomUUID()}:`;
+    const inboxQueueKey = `${prefix}inbox`;
+    const client = await redisEnv.createClient();
+    const input = {
+      id: prefix,
+      remoteJid: "5511999998888@s.whatsapp.net",
+      senderJid: "5511999998888@s.whatsapp.net",
+      timestamp: 1700000000,
+      fromMe: false,
+      type: "text" as const,
+      textBody: "!s",
+    };
+    const message = { ...input, dedupHash: calculateDedupHash(input) };
+    const marker = `dedupe:msg:${getInboundDedupCandidates(message, 5).primary}`;
+    const publisher = new RedisInboundPublisher({ client, inboxQueueKey });
+
+    try {
+      await client.set(inboxQueueKey, "wrong Redis type");
+      expect(await publisher.publish(message)).toEqual({ published: false, reason: "ERROR" });
+      expect(await client.get(marker)).toBeNull();
+      await client.del(inboxQueueKey);
+
+      expect(await publisher.publish(message)).toEqual({
+        published: true,
+        queueKey: inboxQueueKey,
+      });
+      expect(await publisher.publish(message)).toEqual({ published: false, reason: "DUPLICATE" });
+      expect(await client.lLen(inboxQueueKey)).toBe(1);
+      expect(await client.rPop(inboxQueueKey)).toBe(JSON.stringify(message));
+    } finally {
+      await client.del([inboxQueueKey, marker]);
+      await client.disconnect();
     }
   });
 

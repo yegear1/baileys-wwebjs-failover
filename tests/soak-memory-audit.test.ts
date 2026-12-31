@@ -343,7 +343,6 @@ describe("Gateway Soak & Long-Running Memory Leak Audit", () => {
       // 2. Flood publisher with duplicate messages
       for (let i = 0; i < DUPLICATE_MESSAGES; i++) {
         const text = `High-throughput inbound soak message #${i}`;
-        // Same timestamp bucket within 10s
         const timestamp = Date.now();
         const dedupHash = calculateDedupHash({
           remoteJid: `551199999${String(i).padStart(6, "0")}@s.whatsapp.net`,
@@ -353,7 +352,7 @@ describe("Gateway Soak & Long-Running Memory Leak Audit", () => {
         });
 
         const res = await publisher.publish({
-          id: `inbound_dup_${i}`,
+          id: `inbound_${i}`,
           remoteJid: `551199999${String(i).padStart(6, "0")}@s.whatsapp.net`,
           senderJid: `551199999${String(i).padStart(6, "0")}@s.whatsapp.net`,
           timestamp,

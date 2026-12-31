@@ -19,11 +19,10 @@ export interface PublishResult {
  * Publishes normalized inbound messages to the downstream Redis queue with
  * distributed deduplication protection.
  *
- * INVARIANT: Push to inbox queue (LPUSH whatsapp:receive:inbox) occurs strictly
- * after acquiring the atomic deduplication lock to guarantee at-most-once delivery.
+ * INVARIANT: Deduplication and LPUSH share a Redis script so a retry never confuses
+ * a rejected inbox write with an already published message.
  */
 export class RedisInboundPublisher {
-  private readonly client: IRedisClient;
   private readonly deduplicator: RedisDeduplicator;
   private readonly inboxQueueKey: string;
 
@@ -33,30 +32,22 @@ export class RedisInboundPublisher {
   private lastDuplicateAt?: Date | undefined;
 
   constructor(options: RedisInboundPublisherOptions) {
-    this.client = options.client;
     this.deduplicator = options.deduplicator ?? new RedisDeduplicator({ client: options.client });
     this.inboxQueueKey = options.inboxQueueKey ?? DEFAULT_INBOX_QUEUE;
   }
 
   async publish(msg: InboundMessage): Promise<PublishResult> {
-    const isNovel = await this.deduplicator.acquireLock(msg);
-    if (!isNovel) {
-      this.duplicateCount += 1;
-      this.lastDuplicateAt = new Date();
-      logger.info(
-        {
-          id: msg.id,
-          remoteJid: msg.remoteJid,
-          dedupHash: msg.dedupHash,
-        },
-        "Inbound message discarded by deduplication lock",
-      );
-      return { published: false, reason: "DUPLICATE" };
-    }
-
     try {
-      const payloadString = JSON.stringify(msg);
-      await this.client.lPush(this.inboxQueueKey, payloadString);
+      const published = await this.deduplicator.publishToInbox(msg, this.inboxQueueKey);
+      if (!published) {
+        this.duplicateCount += 1;
+        this.lastDuplicateAt = new Date();
+        logger.info(
+          { id: msg.id, remoteJid: msg.remoteJid, dedupHash: msg.dedupHash },
+          "Inbound message discarded by deduplication lock",
+        );
+        return { published: false, reason: "DUPLICATE" };
+      }
 
       this.publishedCount += 1;
       this.lastPublishedAt = new Date();

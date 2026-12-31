@@ -60,16 +60,17 @@ export interface IWhatsAppDriver {
 | Channel / Key | Role | Type | TTL / Contract | Notes |
 |---|---|---|---|---|
 | `gateway:active_engine` | Distributed Fencing Lock | String (`"baileys"` \| `"wwebjs"`) | Managed by Orchestrator | Prevents split-brain consumption |
-| `dedupe:msg:<hash>` | Inbound Deduplication | Key flag (`"1"`) | 300 seconds (`EX 300`) | At-most-once processing filter |
+| `dedupe:msg:v2:*` | Inbound Deduplication | Key flag (`"1"`) | 300 seconds (`EX 300`) | Committed with the inbox write in Redis |
 | `whatsapp:receive:inbox` | Normalized Incoming Messages | Redis Queue (`LPUSH`) | `InboundMessagePayload` | Consumed by downstream workers |
 | `whatsapp:send:priority` | Priority Outbound Dispatch | Redis Queue (`BLPOP`) | `SendMessagePayload` (`urgent` \| `normal`) | Drained strictly before low-priority queue |
 | `whatsapp:send:low` | Low-Priority Outbound Dispatch | Redis Queue (`BLPOP`) | `SendMessagePayload` (`low`) | Consumed when priority queue is empty |
 | `whatsapp:send:dlq` | Dead Letter Queue | Redis Queue (`LPUSH`) | Exhausted / malformed payloads | Unroutable messages after 3 retries |
 
-**Deduplication Hash Algorithm:**
-$$\text{hash} = \text{SHA256}(\text{remoteJid} + \text{senderJid} + (\text{textBody} \parallel \text{mediaDigest}) + \lfloor\text{timestamp} / 10\rfloor)$$
-* Absorbs $\pm 5\text{s}$ cross-device socket clock skew.
-* Media messages use content SHA-256 or WhatsApp file hash instead of empty body.
+**Inbound Publication:**
+* Identity uses the normalized conversation, direction, and comparable WhatsApp stanza ID. Serialized WWebJS IDs are unwrapped when their conversation and direction match.
+* Fallback identity combines normalized sender and conversation, direction, type, text, and media digest within ±5 seconds. Only the event's own second is marked.
+* Keep the public `dedupHash` field and inbox payload compatible with downstream consumers. Redis Lua removes its marker if the inbox write is rejected. A retry after an ambiguous response uses the same identity.
+* The manager retries failed publication twice. Replay or durable staging across a prolonged Redis outage remains an operational acceptance item.
 
 **Outbound Reliability, Anti-Ban Jitter & WAN Invariants:**
 * Baileys send operations race against a deterministic 15s timeout (`SEND_MESSAGE_TIMEOUT_MS`).
@@ -134,7 +135,7 @@ $$\text{hash} = \text{SHA256}(\text{remoteJid} + \text{senderJid} + (\text{textB
 
 | Debt | Rationale | Revisit When |
 |---|---|---|
-| Inbound deduplication via 10s bucket SHA256 | Hash with 10s timestamp bucket handles 99.99% of failover overlaps without complex distributed vector clocks. | If identical messages legitimately arrive from the same sender within 10 seconds. |
+| Inbound recovery during a prolonged Redis outage | Atomic inbox publication and bounded retries cover ambiguous writes while Redis is available. | Verify real-driver replay or add durable staging before certifying recovery across a sustained outage. |
 | Cold-start delay on failover | Accepting a 15–30s delay during failover eliminates the continuous 500 MB RAM overhead of a hot-standby browser. | If sub-second failover SLA becomes a mandatory business requirement (can switch to Warm-Standby). |
 
 ---

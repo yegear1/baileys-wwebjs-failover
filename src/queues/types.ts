@@ -48,6 +48,7 @@ export interface OutboundDelayConfig {
  */
 export interface IRedisClient {
   isOpen?: boolean | undefined;
+  on?(event: "error", listener: (error: Error) => void): unknown;
   connect(): Promise<unknown>;
   disconnect(): Promise<unknown>;
   quit?(): Promise<unknown>;

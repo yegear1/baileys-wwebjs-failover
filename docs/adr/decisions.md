@@ -164,3 +164,11 @@ type: architectural-decision-log
   - Expose `POST /failback` on the Gateway HTTP server. If primary is connected/ready, initiate an immediate transition from `FALLBACK_ACTIVE` to `RECOVERY_SWAP` (returning HTTP 202 Accepted); if primary is not connected, reject with HTTP 409 Conflict.
 - **Consequences:**
   - Outbound traffic during fallback mode does not interfere with primary breaker metrics, and failback is guaranteed to trigger automatically or manually on demand.
+
+---
+
+### Message Identity and Atomic Inbox Publication
+
+- **Context**. The original content bucket could suppress distinct commands. Separately claiming the deduplication key could suppress a retry after an inbox write failed.
+- **Decision**. Prefer a comparable WhatsApp stanza ID scoped to the normalized conversation and direction. For messages without a comparable ID, check a text-and-media fingerprint within the clock-skew window and mark only the event's own second. Use Redis 7 Lua to check identity, create the marker, and publish to the existing inbox. Remove the marker inside the script if `LPUSH` fails. Reuse the same identity when retrying an ambiguous response.
+- **Consequences**. Preserve the existing inbox schema and `dedupHash` payload. Use versioned Redis marker keys so active legacy content locks cannot suppress distinct messages. At cutover, a replay previously marked by the old algorithm may be published once again. A sustained outage before Redis commits requires verified upstream replay or durable ingress staging.

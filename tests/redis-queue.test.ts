@@ -8,7 +8,7 @@ import type {
 import type { InboundMessage, MessageReceipt, OutboundMessage } from "../src/contracts/messages.js";
 import { RedisFencingLock } from "../src/fsm/fencing.js";
 import { FailoverOrchestrator } from "../src/fsm/orchestrator.js";
-import { RedisDeduplicator } from "../src/queues/dedup-lock.js";
+import { ATOMIC_INBOUND_PUBLISH_LUA_SCRIPT, RedisDeduplicator } from "../src/queues/dedup-lock.js";
 import { RedisInboundPublisher } from "../src/queues/inbound-publisher.js";
 import { RedisQueueManager } from "../src/queues/manager.js";
 import { normalizeOutboundPayload, RedisOutboundWorker } from "../src/queues/outbound-worker.js";
@@ -202,14 +202,19 @@ class MockRedisClient implements IRedisClient {
     options?: { keys?: string[] | undefined; arguments?: string[] | undefined },
   ): Promise<unknown> {
     if (script.includes("EXISTS")) {
-      const keys = options?.keys ?? [];
+      const publishing = script === ATOMIC_INBOUND_PUBLISH_LUA_SCRIPT;
+      const keys = publishing ? (options?.keys ?? []).slice(1) : (options?.keys ?? []);
       for (const key of keys) {
         if (this.kvStore.has(key)) {
           return 0;
         }
       }
-      for (const key of keys) {
-        this.kvStore.set(key, "1");
+      const primary = keys[0];
+      if (primary) this.kvStore.set(primary, "1");
+      const inbox = options?.keys?.[0];
+      const payload = options?.arguments?.[1];
+      if (publishing && inbox && payload !== undefined) {
+        await this.lPush(inbox, payload);
       }
       return 1;
     }
@@ -291,7 +296,7 @@ describe("RedisDeduplicator", () => {
     // Cross-socket duplicate arriving 3s later (absorbed by bucket skew)
     const slightlyLaterMsg: InboundMessage = {
       ...msg,
-      id: "msg_002",
+      id: "false_5511999998888@c.us_msg_001",
       timestamp: 1700000008,
       dedupHash: calculateDedupHash({
         remoteJid: "5511999998888@c.us",
@@ -311,7 +316,7 @@ describe("RedisDeduplicator", () => {
 
     // Socket A arrives at boundary t = 1700000009 (bucket 170000000)
     const msgA: InboundMessage = {
-      id: "msg_socket_a",
+      id: "false_999@lid_msg_socket_a",
       remoteJid: "5511999998888@c.us",
       senderJid: "5511999998888@c.us",
       fromMe: false,
@@ -328,7 +333,7 @@ describe("RedisDeduplicator", () => {
 
     // Socket B arrives at boundary t = 1700000011 (bucket 170000001)
     const msgB: InboundMessage = {
-      id: "msg_socket_b",
+      id: "false_999@lid_msg_socket_b",
       remoteJid: "5511999998888@c.us",
       senderJid: "5511999998888@c.us",
       fromMe: false,

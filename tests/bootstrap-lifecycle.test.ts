@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { GatewayApplication, loadGatewayConfig } from "../src/bootstrap/index.js";
 import type { EngineName, EngineStatus, IWhatsAppDriver } from "../src/contracts/driver.js";
 import type { InboundMessage, MessageReceipt, OutboundMessage } from "../src/contracts/messages.js";
+import { ATOMIC_INBOUND_PUBLISH_LUA_SCRIPT } from "../src/queues/dedup-lock.js";
 import type { IRedisClient } from "../src/queues/types.js";
 import { calculateDedupHash } from "../src/utils/dedup.js";
 
@@ -192,14 +193,19 @@ class MockRedisClient implements IRedisClient {
     options?: { keys?: string[] | undefined; arguments?: string[] | undefined },
   ): Promise<unknown> {
     if (script.includes("EXISTS")) {
-      const keys = options?.keys ?? [];
+      const publishing = script === ATOMIC_INBOUND_PUBLISH_LUA_SCRIPT;
+      const keys = publishing ? (options?.keys ?? []).slice(1) : (options?.keys ?? []);
       for (const k of keys) {
         if (this.kvStore.has(k)) {
           return 0;
         }
       }
-      for (const k of keys) {
-        this.kvStore.set(k, "1");
+      const primary = keys[0];
+      if (primary) this.kvStore.set(primary, "1");
+      const inbox = options?.keys?.[0];
+      const payload = options?.arguments?.[1];
+      if (publishing && inbox && payload !== undefined) {
+        await this.lPush(inbox, payload);
       }
       return 1;
     }

@@ -21,6 +21,8 @@ symptoms:
 
 # [k-007] Cross-Engine Media Digest Parity and Atomic Multi-Bucket Lua Deduplication
 
+The inbound publisher now uses message identity and records only the event's own second for content fallback. The multi-bucket example below documents the earlier implementation. See the current [inbound publication ADR](../../docs/adr/decisions.md#message-identity-and-atomic-inbox-publication).
+
 ## Problem / Symptom
 In hybrid failover topologies where Baileys (primary) and WhatsApp Web JS (standby) concurrently process inbound traffic or failover during reception, media messages were generating divergent deduplication hashes:
 - Baileys provides raw binary SHA-256 digests as `Uint8Array` (`fileSha256`).

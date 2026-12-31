@@ -1,5 +1,7 @@
 import { Buffer } from "node:buffer";
 import { createHash } from "node:crypto";
+import { jidNormalizedUser } from "@whiskeysockets/baileys";
+import type { InboundMessage } from "../contracts/messages.js";
 
 export interface DedupHashInput {
   readonly remoteJid: string;
@@ -108,4 +110,55 @@ export function calculateDedupCandidateHashes(
   }
 
   return candidateHashes;
+}
+
+export interface InboundDedupCandidates {
+  readonly primary: string;
+  readonly candidates: string[];
+}
+
+function getComparableMessageId(message: InboundMessage, conversation: string): string | undefined {
+  const id = message.id.trim();
+  const envelope = /^(true|false)_([^@]+@[^_]+)_(.+?)(?:_[^_]+@[^_]+)?$/.exec(id);
+  if (!envelope) return id || undefined;
+
+  const [, fromMe, remoteJid, stanzaId] = envelope;
+  if (fromMe !== String(message.fromMe) || jidNormalizedUser(remoteJid) !== conversation) {
+    return undefined;
+  }
+  return stanzaId;
+}
+
+export function getInboundDedupCandidates(
+  message: InboundMessage,
+  clockSkewSeconds: number,
+): InboundDedupCandidates {
+  const conversation = jidNormalizedUser(message.remoteJid) || message.remoteJid;
+  const id = getComparableMessageId(message, conversation);
+
+  // INVARIANT: A known message ID takes precedence over content so repeated commands stay distinct.
+  if (id) {
+    const hash = createHash("sha256").update(JSON.stringify([conversation, message.fromMe, id]));
+    const primary = `v2:id:${hash.digest("hex")}`;
+    return { primary, candidates: [primary] };
+  }
+
+  const text = (message.textBody ?? "").trim();
+  const mediaDigest = normalizeMediaDigest(message.media?.digest) ?? "";
+  const sender = jidNormalizedUser(message.senderJid) || message.senderJid;
+  const fingerprint = createHash("sha256")
+    .update(JSON.stringify([conversation, sender, message.fromMe, message.type, text, mediaDigest]))
+    .digest("hex");
+  const timestamp = normalizeTimestampToSeconds(message.timestamp);
+  const primary = `v2:content:${fingerprint}:${timestamp}`;
+  const candidates = [primary];
+
+  // INVARIANT: Only the arrival's own second is written. Neighboring checks absorb clock skew
+  // without extending an earlier event's lock into further windows.
+  for (let offset = 1; offset <= clockSkewSeconds; offset++) {
+    candidates.push(`v2:content:${fingerprint}:${timestamp - offset}`);
+    candidates.push(`v2:content:${fingerprint}:${timestamp + offset}`);
+  }
+
+  return { primary, candidates };
 }

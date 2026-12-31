@@ -6,6 +6,7 @@ import {
   calculateDedupBucket,
   calculateDedupCandidateHashes,
   calculateDedupHash,
+  getInboundDedupCandidates,
   normalizeMediaDigest,
   normalizeTimestampToSeconds,
 } from "../src/utils/dedup.js";
@@ -167,5 +168,57 @@ describe("Deduplication Engine", () => {
     expect(baileysInbound?.media?.digest).toBe(sha256Hex);
     expect(wwebjsInbound?.media?.digest).toBe(sha256Hex);
     expect(baileysInbound?.dedupHash).toBe(wwebjsInbound?.dedupHash);
+  });
+
+  it("matches a group stanza ID with a serialized WWebJS ID that includes the participant", () => {
+    const baileys = mapBaileysMessageToInbound({
+      key: {
+        id: "GROUP_MESSAGE",
+        remoteJid: "123-456@g.us",
+        participant: "5511999998888:4@s.whatsapp.net",
+      },
+      messageTimestamp: 1700000000,
+      message: { conversation: "!s" },
+    });
+    const web = mapWWebJSMessageToInbound({
+      id: { _serialized: "false_123-456@g.us_GROUP_MESSAGE_5511999998888@c.us" },
+      from: "123-456@g.us",
+      author: "5511999998888@c.us",
+      fromMe: false,
+      timestamp: 1700000001,
+      type: "chat",
+      body: "!s",
+    });
+    if (!baileys || !web) throw new Error("Both drivers must map the group message");
+    const original = getInboundDedupCandidates(baileys, 5);
+    expect(getInboundDedupCandidates(web, 5)).toEqual(original);
+    expect(getInboundDedupCandidates({ ...web, remoteJid: "987-654@g.us" }, 5)).not.toEqual(
+      original,
+    );
+  });
+
+  it("uses both text and media digest in the fallback and limits skew to five seconds", () => {
+    const message = {
+      id: "false_123@lid_opaque-id",
+      remoteJid: "5511999998888@s.whatsapp.net",
+      senderJid: "5511999998888@s.whatsapp.net",
+      fromMe: false,
+      timestamp: 1700000000,
+      type: "text" as const,
+      textBody: "!s",
+      media: { mimeType: "image/jpeg", digest: "first digest" },
+      dedupHash: "legacy-hash",
+    };
+    const { primary } = getInboundDedupCandidates(message, 5);
+    expect(
+      getInboundDedupCandidates({ ...message, timestamp: 1700000005 }, 5).candidates,
+    ).toContain(primary);
+    expect(
+      getInboundDedupCandidates({ ...message, timestamp: 1700000006 }, 5).candidates,
+    ).not.toContain(primary);
+    expect(
+      getInboundDedupCandidates({ ...message, media: { ...message.media, digest: "other" } }, 5)
+        .candidates,
+    ).not.toContain(primary);
   });
 });

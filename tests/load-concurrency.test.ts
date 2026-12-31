@@ -388,7 +388,7 @@ describe("End-to-End Load & Sustained Queue Concurrency Verification", () => {
 
         for (let c = 0; c < copiesPerMessage; c++) {
           const rawMsg = {
-            id: `msg_inbound_${u}_copy_${c}`,
+            id: `msg_inbound_${uniqueRunTag}_${u}`,
             remoteJid,
             senderJid,
             fromMe: false,

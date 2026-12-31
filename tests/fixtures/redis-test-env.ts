@@ -2,9 +2,11 @@ import { execSync } from "node:child_process";
 import crypto from "node:crypto";
 import net from "node:net";
 import { createClient } from "redis";
+import { ATOMIC_INBOUND_PUBLISH_LUA_SCRIPT } from "../../src/queues/dedup-lock.js";
 import type { IRedisClient } from "../../src/queues/types.js";
 
 export interface ITestRedisClient extends IRedisClient {
+  eval: NonNullable<IRedisClient["eval"]>;
   rPop(key: string): Promise<string | null>;
   lLen(key: string): Promise<number>;
   ttl(key: string): Promise<number>;
@@ -17,6 +19,15 @@ export interface RedisTestEnvironment {
   createClient(): Promise<ITestRedisClient>;
   cleanupKeys(pattern: string): Promise<void>;
   stop(): Promise<void>;
+}
+
+function createTestClient(
+  options: Parameters<typeof createClient>[0],
+): ReturnType<typeof createClient> {
+  return createClient(options).on("error", () => {
+    // INVARIANT: Test commands surface their own failures. A socket closing during
+    // fixture teardown must not abort the Vitest worker before it reports the assertions.
+  });
 }
 
 export async function getFreePort(): Promise<number> {
@@ -37,10 +48,11 @@ export async function getFreePort(): Promise<number> {
 }
 
 async function isRedisResponding(url: string, timeoutMs = 1500): Promise<boolean> {
-  const client = createClient({
+  const client = createTestClient({
     url,
     socket: {
       connectTimeout: timeoutMs,
+      reconnectStrategy: false,
     },
   });
 
@@ -220,7 +232,8 @@ class InMemoryRedisClient implements ITestRedisClient {
     // INVARIANT: Synchronous check and set simulates Redis single-threaded Lua script atomicity
     // without yielding to the JS microtask queue between candidate key checks.
     if (script.includes("EXISTS")) {
-      const keys = options?.keys ?? [];
+      const publishing = script === ATOMIC_INBOUND_PUBLISH_LUA_SCRIPT;
+      const keys = publishing ? (options?.keys ?? []).slice(1) : (options?.keys ?? []);
       const ttlSec = options?.arguments?.[0] ? Number(options.arguments[0]) : 300;
 
       for (const k of keys) {
@@ -233,9 +246,18 @@ class InMemoryRedisClient implements ITestRedisClient {
         }
       }
 
-      for (const k of keys) {
-        this.store.set(k, "1");
-        this.expirations.set(k, Date.now() + ttlSec * 1000);
+      const primary = keys[0];
+      const inbox = options?.keys?.[0];
+      const payload = options?.arguments?.[1];
+      if (publishing && inbox && this.store.has(inbox)) {
+        throw new Error("WRONGTYPE Operation against a key holding the wrong kind of value");
+      }
+      if (primary) {
+        this.store.set(primary, "1");
+        this.expirations.set(primary, Date.now() + ttlSec * 1000);
+      }
+      if (publishing && inbox && payload !== undefined) {
+        await this.lPush(inbox, payload);
       }
 
       return 1;
@@ -353,12 +375,12 @@ export async function setupRedisTestEnvironment(): Promise<RedisTestEnvironment>
         url: ephemeralUrl,
         isLiveRedis: true,
         createClient: async (): Promise<ITestRedisClient> => {
-          const client = createClient({ url: ephemeralUrl });
+          const client = createTestClient({ url: ephemeralUrl });
           await client.connect();
           return client as unknown as ITestRedisClient;
         },
         cleanupKeys: async (pattern: string): Promise<void> => {
-          const client = createClient({ url: ephemeralUrl });
+          const client = createTestClient({ url: ephemeralUrl });
           await client.connect();
           try {
             const keys = await client.keys(pattern);
@@ -433,12 +455,12 @@ function createLiveEnvironment(url: string): RedisTestEnvironment {
     url,
     isLiveRedis: true,
     createClient: async (): Promise<ITestRedisClient> => {
-      const client = createClient({ url });
+      const client = createTestClient({ url });
       await client.connect();
       return client as unknown as ITestRedisClient;
     },
     cleanupKeys: async (pattern: string): Promise<void> => {
-      const client = createClient({ url });
+      const client = createTestClient({ url });
       await client.connect();
       try {
         const keys = await client.keys(pattern);

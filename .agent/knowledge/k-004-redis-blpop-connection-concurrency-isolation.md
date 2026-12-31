@@ -59,6 +59,8 @@ const lock = new RedisFencingLock({ client });
 
 Additionally, set short `blpopTimeoutSeconds` (e.g., 2s) to allow timely inspection of orchestrator transition states (`FENCING`, `COLD_START_STANDBY`, `RECOVERY_SWAP`) and graceful process shutdown.
 
+Register an `error` listener on each connection, including duplicates, before connecting. Node-redis emits socket failures separately from command rejections. A connection without a listener can abort the process before the inbound retry runs. Test availability probes disable reconnect so one unavailable Redis address cannot delay fixture selection indefinitely.
+
 ---
 
 ## Invariant Verification Command
