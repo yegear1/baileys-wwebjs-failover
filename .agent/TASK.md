@@ -7,10 +7,17 @@
 
 ## Active Task
 
-### [06.3] Operational Observability & Production Rollout Verification
+### [06.4] Reliable Inbound Publication
 
 **Status:** `RUNNING`
-**Objective:** Define post-release operational observability, alerting dashboards, and production rollout verification.
+**Objective:** Preserve distinct inbound messages and remove the failure window between deduplication and inbox publication.
+
+- [x] Prefer the WhatsApp message ID scoped to the conversation. Use a text and media digest fallback for events without a comparable ID.
+- [x] Commit deduplication and inbox publication in one Redis script. Retry ambiguous results by the same identity and surface exhausted publication failures.
+- [x] Verify with real Redis that cross-engine identity fixtures and a lost Redis response produce one inbox item, distinct IDs with repeated content produce two, and a rejected write leaves the event retryable.
+- [ ] Validate replay during a prolonged Redis outage with both real drivers. If replay is unavailable, use durable ingress staging before considering the event accepted.
+
+**Implementation checkpoint:** `cf554e4`. `pnpm test` passed 281 tests, including real Redis coverage. `pnpm typecheck`, `pnpm lint`, `pnpm build`, and `git diff --check` passed. Live-driver replay remains open.
 
 ---
 
@@ -28,9 +35,8 @@
 
 > Tag pre-approved tasks having strictly disjoint file scopes with `` `` and `Paths: ...` for concurrent `task-queue` execution.
 
-- **[06.4]** `` Inbound Message Deduplication by Canonical Message ID & Concatenated Media Digest
-  - **Objective:** Eliminate false-positive message drops on rapid commands (!s) by using unique remote `msg.id` as primary deduplication lock and concatenating `textBody:mediaDigest` in candidate content fallback. Prevent cross-bucket 300s TTL cascade on adjacent time windows.
-  - **Paths:** `src/utils/dedup.ts`, `src/queues/dedup-lock.ts`, `src/queues/inbound-publisher.ts`, `tests/`
+- **[06.5] Recoverable Outbound Dispatch.** Preserve existing queues, payloads, and priority. Reserve each item with a unique ID, source queue, and recovery deadline before sending. Complete the reservation after success or confirmed transfer to retry or DLQ. Recover abandoned items after restart and distinguish uncertain external delivery. Prove recovery with real Redis by interrupting the worker after reservation and by rejecting retry and DLQ writes. Rehearse draining or returning pending reservations before reverting to an older worker.
+- **[06.3] Operational Observability & Production Rollout Verification.** Resume after both queue changes. Run the candidate pinned by digest in an isolated production canary with separate Redis, volumes, and paired test sessions. Disconnect Baileys while Redis and WAN stay available. Reconcile IDs at the recipient and inbox before, during, and after the WWebJS promotion and automatic failback. Proposed acceptance is first confirmed WWebJS delivery within 60 seconds of `FENCING`, all test IDs accounted for, zero unexpected duplicates or DLQ entries, and zero abandoned reservations. Verify the main account in an approved window or observe a live transition. Abort on confirmed loss, flapping, more than one minute of downtime, or sustained DLQ growth. Preserve the previous image digest and apply the rollout runbook.
 
 ---
 
