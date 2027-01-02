@@ -5,6 +5,7 @@ export default defineConfig({
     globals: true,
     environment: "node",
     include: ["tests/**/*.test.ts"],
+    globalSetup: ["./tests/fixtures/redis-global-setup.ts"],
     pool: "forks",
     // INVARIANT: The soak audit measures retained heap after explicit collection.
     poolOptions: { forks: { execArgv: ["--expose-gc"] } },

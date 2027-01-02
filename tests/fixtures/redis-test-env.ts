@@ -47,7 +47,7 @@ export async function getFreePort(): Promise<number> {
   });
 }
 
-async function isRedisResponding(url: string, timeoutMs = 1500): Promise<boolean> {
+export async function isRedisResponding(url: string, timeoutMs = 1500): Promise<boolean> {
   const client = createTestClient({
     url,
     socket: {
@@ -354,7 +354,7 @@ export async function setupRedisTestEnvironment(): Promise<RedisTestEnvironment>
   try {
     const port = await getFreePort();
     const containerName = `redis-e2e-${crypto.randomBytes(4).toString("hex")}`;
-    const dockerCmd = `docker run -d --name ${containerName} -p 127.0.0.1:${port}:6379 redis:7-alpine redis-server --save "" --appendonly no`;
+    const dockerCmd = `docker run -d --rm --name ${containerName} -p 127.0.0.1:${port}:6379 redis:7-alpine redis-server --save "" --appendonly no`;
     execSync(dockerCmd, { stdio: ["ignore", "pipe", "ignore"], encoding: "utf8" });
 
     const ephemeralUrl = `redis://127.0.0.1:${port}`;

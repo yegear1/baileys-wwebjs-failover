@@ -347,6 +347,7 @@ describe("End-to-End Load & Sustained Queue Concurrency Verification", () => {
       REDIS_URL: redisEnv.url,
       AUTH_DIR_BAILEYS: authBaileys,
       AUTH_DIR_WWEBJS: authWWebJS,
+      BLPOP_TIMEOUT_SECONDS: "0.05",
       INBOX_QUEUE_KEY: inboxKey,
       OUTBOUND_QUEUE_KEY: outboundKey,
       FENCING_LOCK_KEY: fencingKey,
