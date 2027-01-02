@@ -537,6 +537,72 @@ describe("normalizeOutboundPayload", () => {
     });
     expect(docVideo.content.type).toBe("document");
   });
+
+  it("rejects invalid payloads identically to OutboundQueuePayloadSchema", () => {
+    expect(() => normalizeOutboundPayload(null)).toThrow();
+    expect(() => normalizeOutboundPayload(123)).toThrow();
+    expect(() => normalizeOutboundPayload([])).toThrow();
+    expect(() =>
+      normalizeOutboundPayload({
+        to: "5511999998888@s.whatsapp.net",
+        type: "text",
+        priority: "invalid",
+      }),
+    ).toThrow();
+    expect(() =>
+      normalizeOutboundPayload({
+        phone_number: "5511999998888@c.us",
+        media: { mimeType: "" },
+      }),
+    ).toThrow();
+    expect(() =>
+      normalizeOutboundPayload({
+        phone_number: "5511999998888@c.us",
+        sticker_fast: "not-a-bool",
+      }),
+    ).toThrow();
+    expect(() =>
+      normalizeOutboundPayload({
+        phone_number: "5511999998888@c.us",
+        mentions: [123],
+      }),
+    ).toThrow();
+  });
+
+  it("preserves Zod union fallback and numeric coercion parity on edge cases", () => {
+    const canonicalUnknownType = normalizeOutboundPayload({
+      phone_number: "123",
+      type: "bogus",
+    });
+    expect(canonicalUnknownType.to).toBe("123");
+    expect(canonicalUnknownType.content.type).toBe("text");
+
+    const nativeUnknownField = normalizeOutboundPayload({
+      to: "123",
+      type: "text",
+      sticker_fast: "bad",
+    });
+    expect(nativeUnknownField.to).toBe("123");
+    expect(nativeUnknownField.content.type).toBe("text");
+
+    const coercedCanonical = normalizeOutboundPayload({
+      phone_number: "123",
+      is_sticker: true,
+      audio_base64: "T2dnUwACAAAAAAAAAAA=",
+      audio_seconds: "5",
+      retryCount: "2",
+    });
+    expect(coercedCanonical.retryCount).toBe(2);
+    expect(coercedCanonical.content.stickerAudio?.seconds).toBe(5);
+
+    const nullAudioSeconds = normalizeOutboundPayload({
+      phone_number: "123",
+      is_sticker: true,
+      audio_base64: "T2dnUwACAAAAAAAAAAA=",
+      audio_seconds: null,
+    });
+    expect(nullAudioSeconds.content.stickerAudio?.seconds).toBeUndefined();
+  });
 });
 
 describe("RedisOutboundWorker & Failover Backpressure", () => {

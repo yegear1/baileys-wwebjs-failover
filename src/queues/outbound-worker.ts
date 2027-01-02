@@ -140,12 +140,260 @@ function resolveStickerAudioFromFields(fields: {
   };
 }
 
+const NATIVE_MESSAGE_TYPES: ReadonlySet<string> = new Set([
+  "text",
+  "image",
+  "video",
+  "audio",
+  "document",
+  "sticker",
+]);
+
+const VALID_PRIORITIES: ReadonlySet<string> = new Set(["urgent", "normal", "low"]);
+const VALID_STICKER_PROFILES: ReadonlySet<string> = new Set(["balanced", "quality", "smooth"]);
+
+type PayloadFieldKind =
+  | "string"
+  | "nullable_string"
+  | "boolean"
+  | "priority"
+  | "sticker_profile"
+  | "string_array"
+  | "nullable_string_array"
+  | "nonneg_int"
+  | "nullable_nonneg_number"
+  | "media"
+  | "sticker_audio";
+
+const MEDIA_ATTACHMENT_KEYS: ReadonlySet<string> = new Set([
+  "mimeType",
+  "filename",
+  "digest",
+  "url",
+  "data",
+  "sizeBytes",
+  "caption",
+]);
+
+const STICKER_AUDIO_KEYS: ReadonlySet<string> = new Set(["mimeType", "data", "url", "seconds"]);
+
+const NATIVE_FIELD_KINDS: Readonly<Record<string, PayloadFieldKind>> = {
+  id: "string",
+  to: "string",
+  type: "string",
+  text: "string",
+  media: "media",
+  stickerAudio: "sticker_audio",
+  quotedMessageId: "nullable_string",
+  stickerName: "string",
+  stickerAuthor: "string",
+  mentions: "string_array",
+  sendAsDocument: "boolean",
+  audio_base64: "nullable_string",
+  audioBase64: "nullable_string",
+  audio_mimetype: "nullable_string",
+  audioMimetype: "nullable_string",
+  audio_seconds: "nullable_nonneg_number",
+  audioSeconds: "nullable_nonneg_number",
+  audio_url: "nullable_string",
+  audioUrl: "nullable_string",
+  priority: "priority",
+  retryCount: "nonneg_int",
+  lastError: "string",
+  requeuedAt: "string",
+};
+
+const CANONICAL_FIELD_KINDS: Readonly<Record<string, PayloadFieldKind>> = {
+  id: "string",
+  media: "media",
+  phone_number: "string",
+  number: "string",
+  to: "string",
+  content: "string",
+  message: "string",
+  text: "string",
+  quote_id: "nullable_string",
+  quotedMessageId: "nullable_string",
+  reply_to_id: "nullable_string",
+  is_sticker: "boolean",
+  isSticker: "boolean",
+  asSticker: "boolean",
+  media_base64: "nullable_string",
+  mediaBase64: "nullable_string",
+  mediaData: "nullable_string",
+  media_mimetype: "nullable_string",
+  mediaMimetype: "nullable_string",
+  mimetype: "nullable_string",
+  media_url: "nullable_string",
+  mediaUrl: "nullable_string",
+  audio_base64: "nullable_string",
+  audioBase64: "nullable_string",
+  audio_mimetype: "nullable_string",
+  audioMimetype: "nullable_string",
+  audio_seconds: "nullable_nonneg_number",
+  audioSeconds: "nullable_nonneg_number",
+  audio_url: "nullable_string",
+  audioUrl: "nullable_string",
+  send_as_document: "boolean",
+  sendAsDocument: "boolean",
+  sticker_name: "nullable_string",
+  stickerName: "nullable_string",
+  pack_name: "nullable_string",
+  packName: "nullable_string",
+  sticker_author: "nullable_string",
+  stickerAuthor: "nullable_string",
+  author: "nullable_string",
+  sticker_fast: "boolean",
+  stickerFast: "boolean",
+  fast: "boolean",
+  sticker_profile: "sticker_profile",
+  stickerProfile: "sticker_profile",
+  profile: "sticker_profile",
+  sticker_square: "boolean",
+  stickerSquare: "boolean",
+  sticker_pad: "boolean",
+  stickerPad: "boolean",
+  sticker_text: "nullable_string",
+  stickerText: "nullable_string",
+  mentions: "nullable_string_array",
+  mentioned_ids: "nullable_string_array",
+  mentionedIds: "nullable_string_array",
+  uuid: "nullable_string",
+  source: "string",
+  priority: "priority",
+  retryCount: "nonneg_int",
+  lastError: "string",
+  requeuedAt: "string",
+};
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isStringArray(value: unknown): value is string[] {
+  if (!Array.isArray(value)) return false;
+  for (let i = 0; i < value.length; i += 1) {
+    if (typeof value[i] !== "string") return false;
+  }
+  return true;
+}
+
+function isValidMediaAttachment(value: unknown): boolean {
+  if (!isPlainRecord(value)) return false;
+  if (typeof value.mimeType !== "string" || value.mimeType.length === 0) return false;
+  for (const key of Object.keys(value)) {
+    if (!MEDIA_ATTACHMENT_KEYS.has(key)) return false;
+    const entry = value[key];
+    if (entry === undefined || key === "mimeType") continue;
+    if (key === "sizeBytes") {
+      if (typeof entry !== "number" || !Number.isInteger(entry) || entry < 0) return false;
+    } else if (key === "data") {
+      if (typeof entry !== "string" && !(entry instanceof Uint8Array)) return false;
+    } else if (typeof entry !== "string") {
+      return false;
+    }
+  }
+  return true;
+}
+
+function isValidStickerAudio(value: unknown): boolean {
+  if (!isPlainRecord(value)) return false;
+  if (typeof value.mimeType !== "string" || value.mimeType.length === 0) return false;
+  for (const key of Object.keys(value)) {
+    if (!STICKER_AUDIO_KEYS.has(key)) return false;
+    const entry = value[key];
+    if (entry === undefined || key === "mimeType") continue;
+    if (key === "seconds") {
+      if (typeof entry !== "number" || !Number.isFinite(entry) || entry < 0) return false;
+    } else if (key === "data") {
+      if (typeof entry !== "string" && !(entry instanceof Uint8Array)) return false;
+    } else if (typeof entry !== "string") {
+      return false;
+    }
+  }
+  return true;
+}
+
+function isValidFieldValue(kind: PayloadFieldKind, value: unknown): boolean {
+  switch (kind) {
+    case "string":
+      return typeof value === "string";
+    case "nullable_string":
+      return value === null || typeof value === "string";
+    case "boolean":
+      return typeof value === "boolean";
+    case "priority":
+      return typeof value === "string" && VALID_PRIORITIES.has(value);
+    case "sticker_profile":
+      return typeof value === "string" && VALID_STICKER_PROFILES.has(value);
+    case "string_array":
+      return isStringArray(value);
+    case "nullable_string_array":
+      return value === null || isStringArray(value);
+    case "nonneg_int":
+      return typeof value === "number" && Number.isInteger(value) && value >= 0;
+    case "nullable_nonneg_number":
+      return value === null || (typeof value === "number" && Number.isFinite(value) && value >= 0);
+    case "media":
+      return isValidMediaAttachment(value);
+    case "sticker_audio":
+      return isValidStickerAudio(value);
+  }
+}
+
+function validateRecordFields(
+  record: Record<string, unknown>,
+  fieldKinds: Readonly<Record<string, PayloadFieldKind>>,
+): boolean {
+  for (const key of Object.keys(record)) {
+    if (!Object.hasOwn(fieldKinds, key)) return false;
+    const value = record[key];
+    if (value === undefined) continue;
+    const kind = fieldKinds[key];
+    if (kind === undefined || !isValidFieldValue(kind, value)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Validates outbound queue payloads without z.union backtracking on the hot path.
+ *
+ * INVARIANT: Avoids allocating and discarding a ZodError for every canonical whatsapp-api
+ * payload. Any non-plain object, invalid value, nested unknown key, or string-coercible
+ * numeric field falls back to OutboundQueuePayloadSchema.parse() for exact schema parity.
+ */
+function parseOutboundPayloadFast(raw: unknown): OutboundQueuePayload {
+  if (!isPlainRecord(raw)) {
+    return OutboundQueuePayloadSchema.parse(raw);
+  }
+
+  const isNativeCandidate =
+    typeof raw.to === "string" &&
+    raw.to.length > 0 &&
+    typeof raw.type === "string" &&
+    NATIVE_MESSAGE_TYPES.has(raw.type);
+
+  if (isNativeCandidate) {
+    if (validateRecordFields(raw, NATIVE_FIELD_KINDS)) {
+      return raw as unknown as NativeSendPayload;
+    }
+    return OutboundQueuePayloadSchema.parse(raw);
+  }
+
+  if (validateRecordFields(raw, CANONICAL_FIELD_KINDS)) {
+    return raw as unknown as OutboundQueuePayload;
+  }
+  return OutboundQueuePayloadSchema.parse(raw);
+}
+
 /**
  * Normalizes outbound queue payloads accepting both canonical whatsapp-api schemas
  * and native gateway message objects.
  */
 export function normalizeOutboundPayload(raw: unknown): NormalizedOutboundRequest {
-  const parsed: OutboundQueuePayload = OutboundQueuePayloadSchema.parse(raw);
+  const parsed: OutboundQueuePayload = parseOutboundPayloadFast(raw);
 
   if (isNativeSendPayload(parsed)) {
     const to = parsed.to.trim();
