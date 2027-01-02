@@ -10,20 +10,23 @@ WORKDIR /app
 # Enable corepack and prepare pnpm matching project lockfile
 RUN corepack enable && corepack prepare pnpm@12.16.1 --activate
 
-# Copy package manifests and workspace configuration
-COPY package.json pnpm-lock.yaml pnpm-workspace.yaml tsconfig.json tsconfig.build.json ./
+# Copy dependency manifests only so tsconfig edits do not invalidate install cache
+COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
 
 # Install all dependencies (including devDependencies required for compilation)
-RUN pnpm install --frozen-lockfile
+RUN --mount=type=cache,id=pnpm,target=/pnpm/store \
+    pnpm install --frozen-lockfile --store-dir /pnpm/store
 
-# Copy source code
+# Copy TypeScript config and source code
+COPY tsconfig.json tsconfig.build.json ./
 COPY src/ ./src/
 
 # Compile TypeScript
 RUN pnpm build
 
 # Prune devDependencies to keep production closure lean
-RUN pnpm prune --prod
+RUN --mount=type=cache,id=pnpm,target=/pnpm/store \
+    pnpm prune --prod --store-dir /pnpm/store
 
 # ==============================================================================
 # Stage 2: Minimal Production Runtime with Chromium
@@ -39,12 +42,14 @@ ENV NODE_ENV=production \
     AUTH_DIR_WWEBJS=/data/auth/wwebjs
 
 # Install Chromium, CJK/Emoji fonts, and dumb-init for zombie process management
-RUN apt-get update && apt-get install -y --no-install-recommends \
+RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,target=/var/lib/apt,sharing=locked \
+    rm -f /etc/apt/apt.conf.d/docker-clean && \
+    apt-get update && apt-get install -y --no-install-recommends \
     chromium \
     fonts-liberation \
     fonts-noto-color-emoji \
-    dumb-init \
-    && rm -rf /var/lib/apt/lists/*
+    dumb-init
 
 WORKDIR /app
 

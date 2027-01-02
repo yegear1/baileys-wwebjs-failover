@@ -7,5 +7,9 @@ data
 !.env.example
 *.log
 .agent
+tests
+benchmarks
+docs
+*.md
 coverage
 .DS_Store
