@@ -1,4 +1,5 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import QRCode from "qrcode";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { EngineName, EngineStatus, IWhatsAppDriver } from "../src/contracts/driver.js";
 import type { InboundMessage, MessageReceipt, OutboundMessage } from "../src/contracts/messages.js";
 import { InMemoryFencingLock } from "../src/fsm/fencing.js";
@@ -146,6 +147,38 @@ describe("Dual-Device QR Pairing & Granular Health API", () => {
       const svg = await renderer.renderSvg("2@test_pairing_token_123");
       expect(svg).toContain("<svg");
       expect(svg).toContain("</svg>");
+    });
+
+    it("DefaultQrRenderer memoizes repeated tokens, coalesces concurrent renders, and bounds cache", async () => {
+      const toStringSpy = vi.spyOn(QRCode, "toString");
+      try {
+        const renderer = new DefaultQrRenderer();
+
+        // Repeated and concurrent calls for the same token invoke QRCode.toString once
+        const [first, second] = await Promise.all([
+          renderer.renderSvg("2@same_token_abc"),
+          renderer.renderSvg("2@same_token_abc"),
+        ]);
+        const third = await renderer.renderSvg("2@same_token_abc");
+        expect(first).toBe(second);
+        expect(third).toBe(first);
+        expect(toStringSpy).toHaveBeenCalledTimes(1);
+
+        // Rotating to a new token renders again
+        await renderer.renderSvg("2@rotated_token_def");
+        expect(toStringSpy).toHaveBeenCalledTimes(2);
+
+        // Filling past MAX_QR_SVG_CACHE_ENTRIES (8) evicts oldest token
+        for (let i = 0; i < 8; i += 1) {
+          await renderer.renderSvg(`2@evict_token_${i}`);
+        }
+        expect(toStringSpy).toHaveBeenCalledTimes(10);
+
+        await renderer.renderSvg("2@same_token_abc");
+        expect(toStringSpy).toHaveBeenCalledTimes(11);
+      } finally {
+        toStringSpy.mockRestore();
+      }
     });
 
     it("QrService handles SVG renderer failure gracefully by returning raw token", async () => {

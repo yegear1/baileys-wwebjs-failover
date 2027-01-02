@@ -2,15 +2,49 @@ import QRCode from "qrcode";
 import type { IWhatsAppDriver } from "../contracts/driver.js";
 import type { IQrRenderer, QrResponsePayload } from "./types.js";
 
+const MAX_QR_SVG_CACHE_ENTRIES = 8;
+
 /**
  * Default SVG QR code renderer backed by the battle-tested 'qrcode' library.
+ *
+ * INVARIANT: Memoizes up to 8 active QR tokens and coalesces concurrent renders to avoid
+ * recomputing QR matrices and 8-mask penalties on every HTTP poll. Failures are never cached.
  */
 export class DefaultQrRenderer implements IQrRenderer {
+  private readonly svgCache = new Map<string, string>();
+  private readonly inFlight = new Map<string, Promise<string>>();
+
   async renderSvg(text: string): Promise<string> {
-    return QRCode.toString(text, {
+    const cached = this.svgCache.get(text);
+    if (cached !== undefined) {
+      return cached;
+    }
+
+    const pending = this.inFlight.get(text);
+    if (pending) {
+      return pending;
+    }
+
+    const renderPromise = QRCode.toString(text, {
       type: "svg",
       margin: 2,
-    });
+    })
+      .then((svg) => {
+        if (this.svgCache.size >= MAX_QR_SVG_CACHE_ENTRIES) {
+          const oldestKey = this.svgCache.keys().next().value;
+          if (oldestKey !== undefined) {
+            this.svgCache.delete(oldestKey);
+          }
+        }
+        this.svgCache.set(text, svg);
+        return svg;
+      })
+      .finally(() => {
+        this.inFlight.delete(text);
+      });
+
+    this.inFlight.set(text, renderPromise);
+    return renderPromise;
   }
 }
 
