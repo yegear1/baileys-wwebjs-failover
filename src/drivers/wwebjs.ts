@@ -515,9 +515,11 @@ export class WWebJSDriver implements IWhatsAppDriver {
       });
     } catch (err) {
       const errorMessage = err instanceof Error ? err.message : String(err);
+      // INVARIANT: recover() owns the terminal ERROR transition once maxRestartRetries is
+      // exhausted; emitting ERROR mid-recovery breaks DEGRADED outbound buffering during backoff.
       this.updateStatus({
         engine: "wwebjs",
-        state: "ERROR",
+        state: this.isRecovering ? "DEGRADED" : "ERROR",
         connected: false,
         error: errorMessage,
         restartCount: this.restartCount,
