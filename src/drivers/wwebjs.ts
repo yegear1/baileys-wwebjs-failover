@@ -2,11 +2,12 @@ import { randomUUID } from "node:crypto";
 import { existsSync, readdirSync, readFileSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import type { Logger } from "pino";
-import pkg from "whatsapp-web.js";
+import type pkg from "whatsapp-web.js";
 import type { EngineStatus, IWhatsAppDriver, PresenceState } from "../contracts/driver.js";
 import type { InboundMessage, MessageReceipt, OutboundMessage } from "../contracts/messages.js";
-import { logger as defaultLogger } from "../index.js";
+import { logger as defaultLogger } from "../utils/logger.js";
 import { ensureSecureAuthDirectory, purgeAuthDirectory } from "./auth-utils.js";
+import { loadWWebJSModule } from "./wwebjs-loader.js";
 import {
   mapOutboundToWWebJSContent,
   mapWWebJSMessageToInbound,
@@ -14,8 +15,6 @@ import {
   toWWebJSChatId,
   type WWebJSMessageLike,
 } from "./wwebjs-mapper.js";
-
-const { Client, LocalAuth } = pkg;
 
 export const DEFAULT_CHROMIUM_FLAGS = [
   "--no-sandbox",
@@ -282,7 +281,9 @@ export class WWebJSDriver implements IWhatsAppDriver {
   private readonly chromiumArgs: string[];
   private readonly teardownTimeoutMs: number;
   private readonly executablePath: string | undefined;
-  private readonly clientFactory: (options: pkg.ClientOptions) => WWebJSClientInterface;
+  private readonly customClientFactory:
+    | ((options: pkg.ClientOptions) => WWebJSClientInterface)
+    | undefined;
   private readonly readyTimeoutMs: number;
   private readonly awaitReady: boolean;
   private readonly healthCheckIntervalMs: number;
@@ -304,6 +305,7 @@ export class WWebJSDriver implements IWhatsAppDriver {
 
   private pairing: PairingSession | null = null;
   private pairingStart: Promise<void> | null = null;
+  private pairingGeneration = 0;
   private client: WWebJSClientInterface | null = null;
   private qrCode: string | undefined = undefined;
   private status: EngineStatus = {
@@ -331,9 +333,7 @@ export class WWebJSDriver implements IWhatsAppDriver {
     this.chromiumArgs = options.chromiumArgs ?? DEFAULT_CHROMIUM_FLAGS;
     this.teardownTimeoutMs = options.teardownTimeoutMs ?? 5000;
     this.executablePath = options.executablePath ?? process.env.PUPPETEER_EXECUTABLE_PATH;
-    this.clientFactory =
-      options.clientFactory ??
-      ((opts: pkg.ClientOptions) => new Client(opts) as unknown as WWebJSClientInterface);
+    this.customClientFactory = options.clientFactory;
     this.readyTimeoutMs = options.readyTimeoutMs ?? 45_000;
     this.awaitReady = options.awaitReady ?? true;
     this.healthCheckIntervalMs = options.healthCheckIntervalMs ?? 0;
@@ -426,7 +426,11 @@ export class WWebJSDriver implements IWhatsAppDriver {
     });
 
     try {
-      const client = this.clientFactory({
+      const { Client, LocalAuth } = await loadWWebJSModule();
+      const clientFactory =
+        this.customClientFactory ??
+        ((opts: pkg.ClientOptions) => new Client(opts) as unknown as WWebJSClientInterface);
+      const client = clientFactory({
         authStrategy: new LocalAuth({
           dataPath: this.authDir,
         }),
@@ -524,6 +528,7 @@ export class WWebJSDriver implements IWhatsAppDriver {
   }
 
   public async disconnect(): Promise<void> {
+    this.pairingGeneration += 1;
     this.cancelPairingTimers();
     this.isExplicitDisconnect = true;
     this.isRecovering = false;
@@ -1004,7 +1009,7 @@ export class WWebJSDriver implements IWhatsAppDriver {
     return this.pairingStart;
   }
 
-  private startPairing(): Promise<void> {
+  private async startPairing(): Promise<void> {
     ensureSecureAuthDirectory(this.authDir);
     cleanupChromiumLocks(this.authDir, this.logger);
     this.updateStatus({
@@ -1015,9 +1020,17 @@ export class WWebJSDriver implements IWhatsAppDriver {
       isHealthy: true,
     });
 
+    const gen = this.pairingGeneration;
     let client: WWebJSClientInterface;
     try {
-      client = this.clientFactory({
+      const { Client, LocalAuth } = await loadWWebJSModule();
+      if (gen !== this.pairingGeneration || this.isExplicitDisconnect) {
+        return;
+      }
+      const clientFactory =
+        this.customClientFactory ??
+        ((opts: pkg.ClientOptions) => new Client(opts) as unknown as WWebJSClientInterface);
+      client = clientFactory({
         authStrategy: new LocalAuth({ dataPath: this.authDir }),
         puppeteer: {
           headless: true,
@@ -1028,7 +1041,7 @@ export class WWebJSDriver implements IWhatsAppDriver {
       });
     } catch (err) {
       this.markPairingError(err);
-      return Promise.resolve();
+      return;
     }
 
     const session: PairingSession = {
@@ -1040,7 +1053,7 @@ export class WWebJSDriver implements IWhatsAppDriver {
     this.client = client;
     this.pairing = session;
 
-    return new Promise<void>((resolve) => {
+    await new Promise<void>((resolve) => {
       const signal = setTimeout(resolve, this.pairingQrWaitMs);
       signal.unref?.();
       const firstSignal = (): void => {
@@ -1110,6 +1123,7 @@ export class WWebJSDriver implements IWhatsAppDriver {
   }
 
   private async abortPairing(): Promise<void> {
+    this.pairingGeneration += 1;
     const session = this.pairing;
     if (session) {
       await this.finishPairing(session, "DISCONNECTED");

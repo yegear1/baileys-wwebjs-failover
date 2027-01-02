@@ -1,6 +1,6 @@
 import type { FailoverOrchestrator } from "../fsm/orchestrator.js";
 import type { FailoverState } from "../fsm/types.js";
-import { logger } from "../index.js";
+import { logger } from "../utils/logger.js";
 import {
   DEFAULT_BLPOP_TIMEOUT_SECONDS,
   DEFAULT_REACT_JITTER_MAX_MS,

@@ -1,5 +1,5 @@
 import type { InboundMessage } from "../contracts/messages.js";
-import { logger } from "../index.js";
+import { logger } from "../utils/logger.js";
 import { RedisDeduplicator } from "./dedup-lock.js";
 import { DEFAULT_INBOX_QUEUE, type InboundPublisherMetrics, type IRedisClient } from "./types.js";
 

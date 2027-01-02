@@ -7,10 +7,10 @@ import { WWebJSDriver } from "../drivers/wwebjs.js";
 import { RedisFencingLock } from "../fsm/fencing.js";
 import { FailoverOrchestrator } from "../fsm/orchestrator.js";
 import { GatewayHttpServer } from "../http/server.js";
-import { logger } from "../index.js";
 import { StandbyMaintenanceDaemon } from "../maintenance/daemon.js";
 import { RedisQueueManager } from "../queues/manager.js";
 import type { IRedisClient } from "../queues/types.js";
+import { logger } from "../utils/logger.js";
 import { type GatewayConfig, loadGatewayConfig } from "./config.js";
 
 export interface GatewayApplicationOptions {

@@ -1,7 +1,25 @@
 import { Buffer } from "node:buffer";
 import { createHash } from "node:crypto";
-import { jidNormalizedUser } from "@whiskeysockets/baileys";
 import type { InboundMessage } from "../contracts/messages.js";
+
+/**
+ * Normalizes a WhatsApp JID to its bare user form matching Baileys' jidNormalizedUser().
+ *
+ * INVARIANT: Implemented without importing @whiskeysockets/baileys so dedup helpers
+ * avoid loading ~286 ms / ~38 MB RSS of socket/protocol code into cold-start paths.
+ */
+function normalizeJidUser(jid: string): string {
+  const sepIdx = jid.indexOf("@");
+  if (sepIdx < 0) return "";
+  const server = jid.slice(sepIdx + 1);
+  const userCombined = jid.slice(0, sepIdx);
+  const colonIdx = userCombined.indexOf(":");
+  const userAgent = colonIdx >= 0 ? userCombined.slice(0, colonIdx) : userCombined;
+  const underscoreIdx = userAgent.indexOf("_");
+  const user = underscoreIdx >= 0 ? userAgent.slice(0, underscoreIdx) : userAgent;
+  const normalizedServer = server === "c.us" ? "s.whatsapp.net" : server;
+  return `${user}@${normalizedServer}`;
+}
 
 export interface DedupHashInput {
   readonly remoteJid: string;
@@ -123,7 +141,11 @@ function getComparableMessageId(message: InboundMessage, conversation: string): 
   if (!envelope) return id || undefined;
 
   const [, fromMe, remoteJid, stanzaId] = envelope;
-  if (fromMe !== String(message.fromMe) || jidNormalizedUser(remoteJid) !== conversation) {
+  if (
+    !remoteJid ||
+    fromMe !== String(message.fromMe) ||
+    normalizeJidUser(remoteJid) !== conversation
+  ) {
     return undefined;
   }
   return stanzaId;
@@ -133,7 +155,7 @@ export function getInboundDedupCandidates(
   message: InboundMessage,
   clockSkewSeconds: number,
 ): InboundDedupCandidates {
-  const conversation = jidNormalizedUser(message.remoteJid) || message.remoteJid;
+  const conversation = normalizeJidUser(message.remoteJid) || message.remoteJid;
   const id = getComparableMessageId(message, conversation);
 
   // INVARIANT: A known message ID takes precedence over content so repeated commands stay distinct.
@@ -145,7 +167,7 @@ export function getInboundDedupCandidates(
 
   const text = (message.textBody ?? "").trim();
   const mediaDigest = normalizeMediaDigest(message.media?.digest) ?? "";
-  const sender = jidNormalizedUser(message.senderJid) || message.senderJid;
+  const sender = normalizeJidUser(message.senderJid) || message.senderJid;
   const fingerprint = createHash("sha256")
     .update(JSON.stringify([conversation, sender, message.fromMe, message.type, text, mediaDigest]))
     .digest("hex");

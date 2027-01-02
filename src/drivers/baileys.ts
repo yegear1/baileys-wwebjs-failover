@@ -18,8 +18,8 @@ import makeWASocket, {
 import type { Logger } from "pino";
 import type { EngineStatus, IWhatsAppDriver, PresenceState } from "../contracts/driver.js";
 import type { InboundMessage, MessageReceipt, OutboundMessage } from "../contracts/messages.js";
-import { logger as defaultLogger } from "../index.js";
 import { isNonRetryableRecipientError } from "../utils/errors.js";
+import { logger as defaultLogger } from "../utils/logger.js";
 import { ensureSecureAuthDirectory, purgeAuthDirectory } from "./auth-utils.js";
 import {
   ensureAudioStickerProtoSupport,

@@ -1,6 +1,6 @@
 import { GatewayApplication } from "./bootstrap/app.js";
 import { loadGatewayConfig } from "./bootstrap/config.js";
-import { logger } from "./index.js";
+import { logger } from "./utils/logger.js";
 
 /**
  * Main application executable entrypoint.

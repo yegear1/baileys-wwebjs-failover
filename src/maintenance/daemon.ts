@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { Logger } from "pino";
 import type { IWhatsAppDriver } from "../contracts/driver.js";
 import type { FailoverOrchestrator } from "../fsm/orchestrator.js";
-import { logger as defaultLogger } from "../index.js";
+import { logger as defaultLogger } from "../utils/logger.js";
 import {
   calculateNextMaintenanceWindow,
   calculateTypingDelay,

@@ -1,4 +1,4 @@
-import pkg from "whatsapp-web.js";
+import type pkg from "whatsapp-web.js";
 import type {
   InboundMessage,
   MediaAttachment,
@@ -10,8 +10,7 @@ import {
   normalizeMediaDigest,
   normalizeTimestampToSeconds,
 } from "../utils/dedup.js";
-
-const { MessageMedia } = pkg;
+import { loadWWebJSModule } from "./wwebjs-loader.js";
 
 export interface WWebJSDownloadedMedia {
   readonly mimetype?: string;
@@ -266,6 +265,7 @@ export async function mapOutboundToWWebJSContent(
     };
   }
 
+  const { MessageMedia } = await loadWWebJSModule();
   let mediaInstance: pkg.MessageMedia;
 
   if (outbound.media?.data) {

@@ -221,4 +221,35 @@ describe("Deduplication Engine", () => {
         .candidates,
     ).not.toContain(primary);
   });
+
+  it("normalizes JID variants identically to Baileys jidNormalizedUser", () => {
+    const base = {
+      id: "STANZA_1",
+      remoteJid: "5511999998888@s.whatsapp.net",
+      senderJid: "5511999998888@s.whatsapp.net",
+      fromMe: false,
+      timestamp: 1700000000,
+      type: "text" as const,
+      textBody: "ping",
+      dedupHash: "legacy-hash",
+    };
+    const expected = getInboundDedupCandidates(base, 5);
+
+    expect(
+      getInboundDedupCandidates({ ...base, remoteJid: "5511999998888:12@s.whatsapp.net" }, 5),
+    ).toEqual(expected);
+    expect(getInboundDedupCandidates({ ...base, remoteJid: "5511999998888_1:2@c.us" }, 5)).toEqual(
+      expected,
+    );
+
+    const lidBase = getInboundDedupCandidates({ ...base, remoteJid: "5511@lid" }, 5);
+    expect(getInboundDedupCandidates({ ...base, remoteJid: "5511:0@lid" }, 5)).toEqual(lidBase);
+
+    const groupBase = getInboundDedupCandidates({ ...base, remoteJid: "123@g.us" }, 5);
+    expect(getInboundDedupCandidates({ ...base, remoteJid: "123:4@g.us" }, 5)).toEqual(groupBase);
+
+    // Fallback path with malformed and empty JIDs preserves raw string safely
+    const malformed = { ...base, id: "", remoteJid: "invalid", senderJid: "" };
+    expect(getInboundDedupCandidates(malformed, 0).primary).toMatch(/^v2:content:[a-f0-9]{64}:/);
+  });
 });

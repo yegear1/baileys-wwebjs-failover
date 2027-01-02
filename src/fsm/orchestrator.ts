@@ -5,9 +5,9 @@ import type {
   PresenceState,
 } from "../contracts/driver.js";
 import type { InboundMessage, MessageReceipt, OutboundMessage } from "../contracts/messages.js";
-import { logger } from "../index.js";
 import { isNonRetryableRecipientError } from "../utils/errors.js";
 import { checkHostConnectivity } from "../utils/host-connectivity.js";
+import { logger } from "../utils/logger.js";
 import { CircuitBreaker, type CircuitBreakerOptions } from "./circuit-breaker.js";
 import { type IFencingLock, InMemoryFencingLock } from "./fencing.js";
 import type {

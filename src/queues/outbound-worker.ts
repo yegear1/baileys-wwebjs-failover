@@ -1,8 +1,8 @@
 import type { OutboundMessage, StickerAudio } from "../contracts/messages.js";
 import type { FailoverOrchestrator } from "../fsm/orchestrator.js";
 import type { FailoverState } from "../fsm/types.js";
-import { logger } from "../index.js";
 import { isNonRetryableRecipientError } from "../utils/errors.js";
+import { logger } from "../utils/logger.js";
 import {
   DEFAULT_BLPOP_TIMEOUT_SECONDS,
   DEFAULT_DLQ_QUEUE,

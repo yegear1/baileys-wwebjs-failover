@@ -1,7 +1,7 @@
 import { setTimeout as wait } from "node:timers/promises";
 import { RedisFencingLock } from "../fsm/fencing.js";
 import type { FailoverOrchestrator } from "../fsm/orchestrator.js";
-import { logger } from "../index.js";
+import { logger } from "../utils/logger.js";
 import { RedisDeduplicator } from "./dedup-lock.js";
 import { RedisInboundPublisher } from "./inbound-publisher.js";
 import { RedisOutboundWorker } from "./outbound-worker.js";

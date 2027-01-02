@@ -1,6 +1,6 @@
 import http, { type Server } from "node:http";
 import type { AddressInfo } from "node:net";
-import { logger as defaultLogger } from "../index.js";
+import { logger as defaultLogger } from "../utils/logger.js";
 import { HealthService } from "./health-service.js";
 import { MetricsService } from "./metrics-service.js";
 import { DefaultQrRenderer, QrService } from "./qr-service.js";
