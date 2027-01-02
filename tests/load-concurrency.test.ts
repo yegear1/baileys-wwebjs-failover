@@ -498,7 +498,7 @@ describe("End-to-End Load & Sustained Queue Concurrency Verification", () => {
       const uniqueInboundTag = `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
       for (let i = 0; i < messageCount; i++) {
         const rawMsg = {
-          id: `bidi_in_${i}`,
+          id: `bidi_in_${uniqueInboundTag}_${i}`,
           remoteJid: `551196666${String(i).padStart(4, "0")}@s.whatsapp.net`,
           senderJid: `551196666${String(i).padStart(4, "0")}@s.whatsapp.net`,
           timestamp: Math.floor(Date.now() / 1000) + i * 20,
